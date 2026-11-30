@@ -8,6 +8,7 @@ A set of simple quality of life Android helper tools.
 | --- | --- | --- |
 | [adb-record](adb-record/README.md) | Record an Android screen with taps shown, then pull the video to your Mac. | `adb-record checkout-crash`, then press Enter to stop |
 | [adb-shot](adb-shot/README.md) | Screenshot an Android screen to your Mac and the clipboard. | `adb-shot basket-overlap` |
+| [adb-link](adb-link/README.md) | Fire a deeplink at an Android device and see which app and screen opened it, or why nothing did. | `adb-link "myapp://product/123"` |
 | [vid-tool](vid-tool/README.md) | Fix, shrink, compress and trim a video, for example to get a screen recording under an upload limit. | `vid-tool`, then pick a video and what to do |
 | [doc-tool](doc-tool/README.md) | Find out-of-date Markdown pages in a git folder, such as a wiki, by when git says each was last edited, and open them in glow. | `doc-tool ~/wiki`, then pick what to see |
 
@@ -28,6 +29,12 @@ adb-shot -d 5 menu-clipped     # 5-second countdown first
 adb-shot -n 4 checkout-steps   # numbered series, Enter for each shot
 adb-shot -L                    # list screen IDs (foldables), for use with -D
 adb-shot -d 3 -n 2 -o ~/Pictures -D <id> -C -p "menu clipped"   # every option: options first, name last
+
+adb-link "myapp://product/123?ref=push"          # fire a deeplink; always quote it
+adb-link -c -p com.example.app "myapp://basket"  # only this app, from a cold start
+adb-link -b "https://example.com/offers"         # as if tapped on a web page
+adb-link -r -p com.example.app "https://example.com/"   # which apps would open it, plus App Links state
+adb-link -a -b -c -r -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
 
 vid-tool                       # pick a video from the Desktop, then pick from a menu
 vid-tool -f clip.mp4           # fix slow-motion playback; saved as clip-fixed.mp4

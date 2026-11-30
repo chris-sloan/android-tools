@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# adb-link: fire a deeplink at an Android device and report which app opened it.
+set -eo pipefail
+
+# --- Defaults (edit these to taste) ------------------------------------------
+package=""    # app to send links to, e.g. com.example.app (empty = let Android pick)
+browsable=0   # 1 = add the BROWSABLE category, like a link tapped on a web page
+cold=0        # 1 = force-stop the app first, to test a cold start (needs a package)
+
+# --- Config file (overrides the defaults above; updates never touch it) -------
+# Lines of NAME=value. Blank lines and lines starting with # are skipped. A
+# value may be in "double" or 'single' quotes. A leading ~, $HOME or ${HOME}
+# becomes your home folder. Only the names in the defaults block are allowed.
+# The file is read as text, never run as a script.
+die() { echo "$*" >&2; exit 1; }
+conf_file="${XDG_CONFIG_HOME:-$HOME/.config}/android-tools/adb-link.conf"
+conf_names=" package browsable cold "
+
+pkg_re='^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'
+
+# check_setting <name> <value>: if the value is no good, print why and return 1.
+check_setting() {
+  case $1 in
+    package)
+      [[ -z $2 || $2 =~ $pkg_re ]] ||
+        { echo "package needs an app ID like com.example.app (got \"$2\")."; return 1; } ;;
+    browsable | cold) [[ $2 == [01] ]] || { echo "$1 needs 0 or 1 (got \"$2\")."; return 1; } ;;
+  esac
+}
+
+load_config() {
+  [[ -f $conf_file ]] || return 0
+  local line n=0 name val err dq='^"(.*)"$' sq="^'(.*)'\$"
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case $line in '' | '#'*) continue ;; esac
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] ||
+      die "$conf_file, line $n: expected NAME=value (got \"$line\")."
+    name=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    case $conf_names in *" $name "*) ;; *) die "$conf_file, line $n: unknown setting \"$name\"." ;; esac
+    if [[ $val =~ $dq || $val =~ $sq ]]; then
+      val=${BASH_REMATCH[1]}
+    elif [[ $val == [\"\']* ]]; then
+      die "$conf_file, line $n: $name has an opening quote with no closing one."
+    fi
+    case $val in
+      \~ | \~/*) val=$HOME${val:1} ;;
+      '$HOME' | '$HOME/'*) val=$HOME${val:5} ;;
+      '${HOME}' | '${HOME}/'*) val=$HOME${val:7} ;;
+    esac
+    err=$(check_setting "$name" "$val") || die "$conf_file, line $n: $err"
+    printf -v "$name" '%s' "$val"
+  done < "$conf_file"
+}
+load_config
+
+usage() {
+  cat <<EOF
+Usage: adb-link [-p package | -a] [-b] [-c] [-r] link
+
+  link        The deeplink, e.g. "myapp://product/123?ref=push" or an https URL.
+              Quote it: & and ? mean something to your shell.
+  -p package  Send the link to this app only, e.g. com.example.app
+              (default: ${package:-none, Android picks the app})
+  -a          Any app: ignore the package setting for this run
+  -b          Add the BROWSABLE category, like a link tapped on a web page
+  -c          Cold start: force-stop the app first (needs a package)
+  -r          Don't open it. List the apps that would, and for an https link
+              with a package, that app's App Links verification state
+  -h          Show this help
+
+Config file: $conf_file
+Settings there (package, browsable, cold) replace the defaults; options win.
+EOF
+}
+
+resolve_only=0
+
+while getopts "p:abcrh" opt; do
+  case $opt in
+    p) package=$OPTARG ;;
+    a) package="" ;;
+    b) browsable=1 ;;
+    c) cold=1 ;;
+    r) resolve_only=1 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+if (( $# == 0 )); then usage >&2; exit 1; fi
+if (( $# > 1 )); then
+  die "Too many arguments. Quote the link: & and ? mean something to your shell."
+fi
+link=$1
+
+[[ $link =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]] ||
+  die "\"$link\" doesn't start with a scheme, e.g. myapp:// or https://."
+[[ -z $package || $package =~ $pkg_re ]] ||
+  die "-p needs an app ID like com.example.app (got \"$package\")."
+(( cold == 0 || resolve_only == 1 )) || [[ -n $package ]] ||
+  die "-c needs a package: use -p, or set package= in $conf_file."
+
+command -v adb >/dev/null || die "adb not found on PATH."
+
+# --- fzf pickers ---------------------------------------------------------------
+# With fzf installed and a terminal on standard input and standard error, a
+# picker uses fzf. Otherwise it is the numbered select menu. Setting
+# ANDROID_TOOLS_NO_FZF to anything non-empty turns fzf off.
+use_fzf() {
+  [[ -z ${ANDROID_TOOLS_NO_FZF:-} && -t 0 && -t 2 ]] && command -v fzf >/dev/null
+}
+
+# fzf_pick <prompt> <header> [preview command]
+# Reads lines of "label" or "label<TAB>extra" on standard input. Sets $picked to
+# the chosen line's position, counting from 1. Only the label is shown; extra is
+# for the preview command ({3..}). Returns 1 if the user cancels.
+fzf_pick() {
+  local tab=$'\t' line args
+  args=(--height=40% --reverse --delimiter="$tab" --with-nth=2 --prompt="$1> " --header="$2")
+  [[ -z ${3:-} ]] || args+=(--preview="$3" --preview-window=wrap)
+  line=$(awk '{ print NR "\t" $0 }' | fzf "${args[@]}") || return 1
+  picked=${line%%"$tab"*}
+}
+
+# --- Pick a device -----------------------------------------------------------
+serials=()
+while read -r s state _; do
+  [[ $state == "device" ]] && serials+=("$s")
+done < <(adb devices | tail -n +2)
+
+model_of() { adb -s "$1" shell getprop ro.product.model | tr -d '\r'; }
+
+if (( ${#serials[@]} == 0 )); then
+  die "No devices connected (check 'adb devices' for unauthorized ones)."
+elif (( ${#serials[@]} == 1 )); then
+  serial=${serials[0]}
+else
+  labels=()
+  for s in "${serials[@]}"; do labels+=("$(model_of "$s")  [$s]"); done
+  if use_fzf; then
+    if fzf_pick "Device" "Select a device" < <(printf '%s\n' "${labels[@]}"); then
+      serial=${serials[picked-1]}
+    else
+      die "No device selected."
+    fi
+  else
+    echo "Select a device:"
+    PS3="> "
+    select _ in "${labels[@]}"; do
+      if [[ $REPLY =~ ^[0-9]+$ ]] && (( REPLY >= 1 && REPLY <= ${#serials[@]} )); then
+        serial=${serials[REPLY-1]}
+        break
+      fi
+    done
+  fi
+  [[ -n $serial ]] || exit 1
+fi
+
+dev() { adb -s "$serial" "$@"; }
+
+# --- Build the intent --------------------------------------------------------
+# adb shell hands the device's shell one command line, which it splits again.
+# So the link goes in single quotes, with any ' inside written as '\''. That
+# keeps & ? ; # and spaces in the link from being read by the device's shell.
+sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+intent="-a android.intent.action.VIEW"
+(( browsable )) && intent="$intent -c android.intent.category.BROWSABLE"
+intent="$intent -d $(sq "$link")"
+[[ -n $package ]] && intent="$intent $package"
+
+# --- Resolve only (-r) ---------------------------------------------------------
+if (( resolve_only )); then
+  out=$(dev shell "pm query-activities --brief $intent" 2>&1 | tr -d '\r') || true
+  # Each match ends with a line holding just package/activity.
+  found=$(awk '$1 ~ /^[A-Za-z0-9_.]+\/[A-Za-z0-9_.$]+$/ && NF == 1 { print "  " $1 }' <<<"$out")
+  if [[ -z $found ]]; then
+    if [[ $out != "No activities found" ]]; then printf '%s\n' "$out"; fi
+    echo "No app would open this link${package:+ in $package}."
+    exit 1
+  fi
+  echo "Would open in:"
+  printf '%s\n' "$found"
+  if [[ $link =~ ^[Hh][Tt][Tt][Pp][Ss]?: ]]; then
+    if [[ -n $package ]]; then
+      links=$(dev shell pm get-app-links "$package" 2>&1 | tr -d '\r') || true
+      echo
+      if [[ -n $links ]]; then
+        echo "App Links verification for $package:"
+        printf '%s\n' "$links"
+      else
+        echo "$package has no App Links domains (or this Android is older than 12)."
+      fi
+    else
+      echo
+      echo "Without -p, Android 12+ skips the chooser only for a verified App Link."
+      echo "Add -p <package> to see that app's verification state."
+    fi
+  fi
+  exit 0
+fi
+
+# --- Fire it -----------------------------------------------------------------
+if (( cold )); then
+  dev shell am force-stop "$package"
+  echo "Stopped $package first (cold start)."
+fi
+
+code=0
+out=$(dev shell "am start -W $intent" 2>&1 | tr -d '\r') || code=$?
+printf '%s\n' "$out"
+echo
+
+val() { awk -v k="$1:" '$1 == k { sub(/^[^:]*: */, ""); print; exit }' <<<"$out"; }
+activity=$(val Activity)
+
+# Older Android versions exit 0 even when nothing started, so read the output.
+if grep -q '^Error' <<<"$out"; then
+  if grep -q 'unable to resolve Intent' <<<"$out"; then
+    echo "Nothing opened it: no installed app${package:+ called $package} handles this link."
+    echo "Check the scheme and host against the app's intent filters, or try adb-link -r."
+  else
+    echo "Nothing opened it. See the error above."
+  fi
+  exit 1
+elif (( code != 0 )); then
+  echo "am start failed (exit $code)."
+  exit 1
+elif [[ $activity == */com.android.internal.app.ResolverActivity || $activity == */com.android.internal.app.ChooserActivity ]]; then
+  echo "Android showed the app chooser: more than one app handles this link and none is the default."
+elif [[ -n $activity ]]; then
+  state=$(val LaunchState)
+  total=$(val TotalTime)
+  detail=""
+  case $state in
+    COLD | WARM | HOT) detail=", $(tr '[:upper:]' '[:lower:]' <<<"$state") start" ;;
+    UNKNOWN*) detail=", app was already open (link sent to the running screen)" ;;
+  esac
+  [[ -n $total ]] && detail="$detail, ${total} ms"
+  echo "Opened in $activity$detail."
+else
+  echo "Sent. am start didn't say which screen opened; check the device."
+fi
+exit 0

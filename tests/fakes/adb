@@ -1,12 +1,14 @@
 #!/bin/bash
-# Fake adb shared by the tests for adb-shot and adb-record.
-# Put this folder first on PATH. It answers the adb commands those two tools
+# Fake adb shared by the tests for adb-shot, adb-record and adb-link.
+# Put this folder first on PATH. It answers the adb commands those tools
 # use with canned output and logs every call. Nothing here talks to a device.
 #
-# Every reply below was written by hand from what the scripts parse. None was
-# copied from a real device. See docs/testing.md ("Use real output when you
-# have it"): if a real device shows a bug these replies miss, add the real
-# output as a case first, then fix the tool.
+# Each reply says where it came from. Most were written by hand from what the
+# scripts parse. The am start, pm query-activities and pm get-app-links replies
+# for adb-link were copied from a real device (Pixel 9 Pro Fold, Android 17,
+# 2026-11-30) unless marked otherwise. See docs/testing.md ("Use real output
+# when you have it"): if a real device shows a bug these replies miss, add the
+# real output as a case first, then fix the tool.
 #
 # Settings, all optional (set them in the environment):
 #   FAKE_LOG            file that gets one line per call
@@ -19,6 +21,11 @@
 #   FAKE_ADB_CAPFAIL    set: screencap exits 1
 #   FAKE_ADB_REC_SECS   how long the fake screenrecord runs unless stopped (1)
 #   FAKE_ADB_PULL_FAIL  set: 'adb pull' fails
+#   FAKE_ADB_AM         what 'am start -W' reports: ok (default), cold, top,
+#                       chooser, error, other-error, silent
+#   FAKE_ADB_AM_EXIT    exit code of 'am start' (default 0, or 1 for error)
+#   FAKE_ADB_QUERY      what 'pm query-activities' finds: one (default), two, none
+#   FAKE_ADB_APPLINKS   set: 'pm get-app-links' prints a verification block
 echo "adb $*" >> "${FAKE_LOG:-/dev/null}"
 state=${FAKE_STATE:-/tmp}
 
@@ -82,6 +89,60 @@ case "$*" in
   "shell rm -f "*)
     # Written by hand. The real command prints nothing.
     ;;
+  "shell am force-stop "*)
+    # Real: prints nothing.
+    ;;
+  "shell am start -W "*)
+    # Real, except chooser, other-error and silent (written by hand). The real
+    # output ends lines with \r\n over adb shell; the tool strips \r.
+    case ${FAKE_ADB_AM:-ok} in
+      ok | cold)
+        [[ $FAKE_ADB_AM == cold ]] && st=COLD || st=WARM
+        printf 'Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/... }\r\n'
+        printf 'Status: ok\r\nLaunchState: %s\r\n' "$st"
+        printf 'Activity: com.example.app/.LinkActivity\r\nTotalTime: 178\r\nWaitTime: 181\r\nComplete\r\n' ;;
+      top)
+        printf 'Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/... }\r\n'
+        printf 'Status: ok\r\nLaunchState: UNKNOWN (0)\r\n'
+        printf 'Activity: com.example.app/.LinkActivity\r\nWaitTime: 44\r\nComplete\r\n' ;;
+      chooser)
+        printf 'Starting: Intent { act=android.intent.action.VIEW dat=https://example.com/... }\r\n'
+        printf 'Status: ok\r\nLaunchState: COLD\r\n'
+        printf 'Activity: android/com.android.internal.app.ResolverActivity\r\nTotalTime: 300\r\nWaitTime: 310\r\nComplete\r\n' ;;
+      error)
+        printf 'Starting: Intent { act=android.intent.action.VIEW dat=nosuchscheme://x/... }\r\n'
+        printf 'Error: Activity not started, unable to resolve Intent { act=android.intent.action.VIEW dat=nosuchscheme://x/... flg=0x10000000 xflg=0x4 }\r\n'
+        exit "${FAKE_ADB_AM_EXIT:-1}" ;;
+      other-error)
+        printf 'Error: Something else went wrong\r\n'
+        exit "${FAKE_ADB_AM_EXIT:-1}" ;;
+      silent)
+        printf 'Starting: Intent { act=android.intent.action.VIEW }\r\nComplete\r\n' ;;
+    esac
+    exit "${FAKE_ADB_AM_EXIT:-0}" ;;
+  "shell pm query-activities "*)
+    # Real.
+    case ${FAKE_ADB_QUERY:-one} in
+      one)
+        printf '1 activities found:\r\n  Activity #0:\r\n'
+        printf '    priority=0 preferredOrder=0 match=0x208000 specificIndex=-1 isDefault=true\r\n'
+        printf '    com.example.app/.LinkActivity\r\n' ;;
+      two)
+        printf '2 activities found:\r\n  Activity #0:\r\n'
+        printf '    priority=0 preferredOrder=0 match=0x508000 specificIndex=-1 isDefault=true\r\n'
+        printf '    com.example.app/.LinkActivity\r\n  Activity #1:\r\n'
+        printf '    priority=0 preferredOrder=0 match=0x208000 specificIndex=-1 isDefault=true\r\n'
+        printf '    com.android.chrome/com.google.android.apps.chrome.IntentDispatcher\r\n' ;;
+      none) printf 'No activities found\r\n' ;;
+    esac ;;
+  "shell pm get-app-links "*)
+    # Shape is real; the package, domain and "verified" state are written by
+    # hand (the real app showed system_configured). Prints nothing for an app
+    # with no App Links domains, which is also real.
+    if [[ -n $FAKE_ADB_APPLINKS ]]; then
+      printf '  com.example.app:\r\n    ID: 118956e2-04ed-4e83-957c-d676bcebc15f\r\n'
+      printf '    Domain verification state:\r\n      example.com: verified\r\n'
+    fi ;;
   *) echo "fake adb: unhandled: $*" >&2; exit 97 ;;
 esac
 exit 0
