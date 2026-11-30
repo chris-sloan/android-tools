@@ -69,12 +69,15 @@ logged() { grep -qF -- "$1" "$FAKE_LOG"; }
 T() { /bin/bash "$tool" "$@"; }
 two=$'SERIALAAA\tdevice\nSERIALBBB\tdevice\n'
 # shellcheck disable=SC2034  # used inside the single-quoted strings that check evaluates
+tab=$'\t'
+# shellcheck disable=SC2034  # used inside the single-quoted strings that check evaluates
 view='am start -W -a android.intent.action.VIEW'
 
 # --- Help and argument errors -------------------------------------------------------
 run "help" 0 T -h;                                       check 'has "Usage: adb-link"'
 run "unknown option" 1 T -z x://y;                       check 'has "Usage: adb-link"'
-run "no link" 1 T;                                       check 'has "Usage: adb-link" && [[ ! -s $FAKE_LOG ]]'
+run "no link, no saved links" 1 T
+check 'has "Usage: adb-link" && has "No link given, and no link= lines in $conf to pick from." && [[ ! -s $FAKE_LOG ]]'
 run "too many arguments" 1 T 'myapp://a?x=1' b=2;        check 'has "Too many arguments. Quote the link"'
 run "no scheme" 1 T example.com/page;                    check 'has "doesn'"'"'t start with a scheme" && [[ ! -s $FAKE_LOG ]]'
 run "bad -p" 1 T -p 'com.x; rm' myapp://a;               check 'has "-p needs an app ID" && [[ ! -s $FAKE_LOG ]]'
@@ -183,6 +186,67 @@ check 'has "Config file: $conf" && has "(default: com.example.app)"'
 rm -f "$conf"
 XDG_CONFIG_HOME='' run "-h without XDG_CONFIG_HOME" 0 T -h
 check 'has "Config file: $HOME/.config/android-tools/adb-link.conf" && has "none, Android picks the app"'
+
+# --- Saved links: picking -----------------------------------------------------------------
+setconf 'package=com.example.app' 'link=Basket, 2 items | myapp://basket?items=2&x=1' \
+  'link = "Home | myapp://home"' 'link=myapp://no-desc'
+INPUT='1\n' run "no link: pick saved link 1" 0 T
+check 'has "Select a link:" && has "1) Basket, 2 items  myapp://basket?items=2&x=1"'
+# "Basket, 2 items" is 15 characters, so shorter descriptions pad to 15, then 2 spaces.
+check 'has "2) Home$(printf "%13s" "")myapp://home" && has "3) $(printf "%17s" "")myapp://no-desc"'
+check 'has "Link: myapp://basket?items=2&x=1" && logged "-d '"'"'myapp://basket?items=2&x=1'"'"' com.example.app"'
+INPUT='3\n' run "pick a link with no description" 0 T;   check 'logged "-d '"'"'myapp://no-desc'"'"'"'
+INPUT='9\nx\n2\n' run "bad answers, then 2" 0 T;        check 'logged "-d '"'"'myapp://home'"'"'"'
+run "no link, input ends" 1 T;                           check 'has "Select a link:" && ! logged "am start"'
+INPUT='1\n2\n' FAKE_ADB_DEVICES=$two run "picks a link, then a device" 0 T
+check 'logged "adb -s SERIALBBB shell am start" && logged "myapp://basket"'
+INPUT='2\n' run "-r works on a picked link" 0 T -r;      check 'logged "pm query-activities" && logged "myapp://home" && ! logged "am start"'
+run "a link argument skips the list" 0 T myapp://direct; check '! has "Select a link:" && logged "myapp://direct"'
+setconf 'link=myapp://a' 'link=myapp://b'
+INPUT='2\n' run "no descriptions: links only" 0 T
+check 'has "1) myapp://a" && has "2) myapp://b" && logged "-d '"'"'myapp://b'"'"'"'
+setconf 'link=Basket | basket-page'
+run "saved link without a scheme" 1 T myapp://a
+check 'has "$conf, line 1: link needs a link starting with a scheme" && [[ ! -s $FAKE_LOG ]]'
+setconf 'link='
+run "empty saved link" 1 T myapp://a;                    check 'has "$conf, line 1: link needs a link"'
+setconf 'link=myapp://a' 'link=myapp://b'
+run "-h counts the saved links" 0 T -h;                  check 'has "(2 set)"'
+if command -v expect >/dev/null; then
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=2 trun "fzf picks saved link 2" 0 T
+  check 'logged "-d '"'"'myapp://b'"'"'" && ! has "Select a link:"'
+  check 'grep -qF -- "--prompt=Link> " "$FAKE_FZF_LOG" && grep -qF "  in: 2${tab}myapp://b" "$FAKE_FZF_LOG"'
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=esc trun "fzf: Esc on the link picker" 1 T
+  check 'has "No link selected." && [[ ! -s $FAKE_LOG ]]'
+else
+  skip=$((skip+1)); echo "=== SKIP [fzf link picker] expect not found"
+fi
+
+# --- Saving links (-s) ----------------------------------------------------------------
+rm -f "$conf"
+run "-s with no link" 1 T -s Basket;                     check 'has "-s needs the link to save"'
+run "-s makes the file and fires" 0 T -s "  Basket, 2 items " 'myapp://basket?items=2&x=1'
+check 'has "Saved to $conf as \"Basket, 2 items\"." && logged "am start"'
+check '[[ $(cat "$conf") == "link=Basket, 2 items | myapp://basket?items=2&x=1" ]]'
+run "-s again: not added twice" 0 T -s Other 'myapp://basket?items=2&x=1'
+check 'has "Already saved in $conf as \"Basket, 2 items\"." && (( $(grep -c "^link=" "$conf") == 1 ))'
+run "-s -r saves without opening" 0 T -r -s '' myapp://plain
+check 'has "Saved to $conf." && ! logged "am start" && grep -qx "link=myapp://plain" "$conf"'
+INPUT='1\n' run "saved link reads back" 0 T;            check 'logged "-d '"'"'myapp://basket?items=2&x=1'"'"'"'
+FAKE_ADB_DEVICES='' run "-s saves even with no device" 1 T -s Offline myapp://offline
+check 'has "Saved to" && has "No devices connected" && grep -qx "link=Offline | myapp://offline" "$conf"'
+printf 'package=com.example.app' > "$conf"
+run "-s adds a newline to a file without one" 0 T -r -s Next myapp://next
+check '[[ $(sed -n 2p "$conf") == "link=Next | myapp://next" && $(sed -n 1p "$conf") == "package=com.example.app" ]]'
+run "-s: description with |" 1 T -s 'a | b' myapp://x;   check 'has "can'"'"'t contain \" | \""'
+run "-s: description starting with a quote" 1 T -s '"Basket' myapp://x
+check 'has "can'"'"'t start with"'
+run "-s: description starting with ~" 1 T -s '~home' myapp://x; check 'has "can'"'"'t start with"'
+run "-s: link with | needs a description" 1 T -s '' 'myapp://a | b'
+check 'has "needs a description"'
+run "-s: link without a scheme" 1 T -s Basket basket;    check 'has "doesn'"'"'t start with a scheme"'
+check '! grep -q "myapp://x\|basket$" "$conf"'
+rm -f "$conf"
 
 # --- Lint -------------------------------------------------------------------------------
 run "bash -n" 0 bash -n "$tool"

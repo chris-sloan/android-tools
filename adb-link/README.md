@@ -9,17 +9,18 @@ adb-link "myapp://product/123?ref=push"
 ## Usage
 
 ```
-adb-link [-p package | -a] [-b] [-c] [-r] link
+adb-link [-p package | -a] [-b] [-c] [-r] [-s desc] [link]
 ```
 
 | Option | What it does | Default |
 | --- | --- | --- |
-| `link` | The deeplink: a custom scheme (`myapp://...`) or an `https://` URL. | |
+| `link` | The deeplink: a custom scheme (`myapp://...`) or an `https://` URL. Leave it out to [pick a saved link](#saved-links). | |
 | `-p package` | Send the link to this app only, so no other app or chooser can take it. | None: Android picks the app |
 | `-a` | Any app: ignore the `package` setting from the config file for this run. | |
 | `-b` | Add the `BROWSABLE` category, as when a link is tapped on a web page. | Off |
 | `-c` | Cold start: force-stop the app first. Needs a package. | Off |
 | `-r` | Don't open the link. List the apps that would, and for an `https` link with `-p`, that app's App Links verification state. | |
+| `-s desc` | Save the link to your list with a short description (`''` for none), then carry on. With `-r` it saves without opening. | |
 | `-h` | Show help. | |
 
 Options go before the link. **Quote the link.** `&`, `?` and `#` mean something to your shell, so an unquoted link is cut short or split.
@@ -33,7 +34,9 @@ adb-link -c -p com.example.app "myapp://basket"         # from a cold start
 adb-link -b "https://example.com/offers/summer"         # as if tapped in a browser
 adb-link -r "https://example.com/offers/summer"         # which apps would open it?
 adb-link -r -p com.example.app "https://example.com/"   # plus App Links verification
-adb-link -a -b -c -r -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
+adb-link -s "Basket, 2 items" "myapp://basket?items=2"  # save it to your list, then fire it
+adb-link                                                # pick a saved link
+adb-link -a -b -c -r -s "Offers" -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
 ```
 
 `-a` and `-p` together: the last one wins. `-c` is ignored with `-r`, since nothing is opened.
@@ -63,6 +66,40 @@ Opened in com.example.app/.MainActivity, cold start, 241 ms.
 
 Android hides most of the link in `dat=...` for privacy. The full link is sent; only the printout is shortened.
 
+## Saved links
+
+Keep the links you test often in the [config file](#config-file), one `link=` line each, with an optional short description before ` | `:
+
+```
+link=Basket, 2 items | myapp://basket?items=2
+link=Logged-out home | myapp://home?guest=1
+link=https://example.com/offers/summer
+```
+
+Run `adb-link` with no link to pick one. With fzf you type to filter; without it you get a numbered menu:
+
+```
+Select a link:
+1) Basket, 2 items  myapp://basket?items=2
+2) Logged-out home  myapp://home?guest=1
+3)                  https://example.com/offers/summer
+>
+```
+
+The other options still apply to the picked link, so `adb-link -c -r` picks a link and then resolves it.
+
+**To add a link without editing the file,** use `-s` with a description:
+
+```bash
+adb-link -s "Basket, 2 items" "myapp://basket?items=2"     # save, then fire it
+adb-link -r -s "Basket, 2 items" "myapp://basket?items=2"  # save, only list the handlers
+```
+
+- `-s` appends one `link=` line and creates the file if needed. It saves before talking to the device, so the link is kept even if no device is connected.
+- A link that is already in the list is not added again. adb-link says so and shows its description.
+- The description can't contain ` | ` or start with `"`, `'`, `~` or `$`, since those would be read differently from the file.
+- To change or remove a saved link, edit the file. `adb-link -h` prints its path.
+
 ## How it works
 
 1. **Picks a device.** One device attached: it's used. More than one: you choose from a list showing model name and serial. With [fzf](../README.md#4-fzf-optional) installed you type to filter; without it you get a numbered menu (or set `ANDROID_TOOLS_NO_FZF=1`). Esc cancels.
@@ -87,22 +124,27 @@ The built-in defaults are the block at the top of the script:
 package=""    # app to send links to, e.g. com.example.app (empty = let Android pick)
 browsable=0   # 1 = add the BROWSABLE category, like a link tapped on a web page
 cold=0        # 1 = force-stop the app first, to test a cold start (needs a package)
+links=()      # links to pick from when run with no link. In the config file this
+              # is "link", one line per link, with an optional short description:
+              # link=Basket with 2 items | myapp://basket?items=2
 ```
 
 To change them for good, use the config file below. Don't edit the script: your edits get in the way when you update. Command-line options override both for a single run.
 
 ## Config file
 
-adb-link reads `~/.config/android-tools/adb-link.conf` after its built-in defaults, or the same path under `$XDG_CONFIG_HOME` if you set it. `adb-link -h` prints the exact path. The file is optional, and updates and `install.sh` never create, change or remove it.
+adb-link reads `~/.config/android-tools/adb-link.conf` after its built-in defaults, or the same path under `$XDG_CONFIG_HOME` if you set it. `adb-link -h` prints the exact path. The file is optional. Updates and `install.sh` never create, change or remove it; only `adb-link -s` adds to it, and only when you ask.
 
 ```
 # ~/.config/android-tools/adb-link.conf
 package=com.example.app
 browsable=1
+link=Basket, 2 items | myapp://basket?items=2
+link=Logged-out home | myapp://home?guest=1
 ```
 
 - One `NAME=value` per line. Blank lines and lines starting with `#` are skipped. Comments go on their own line, not after a value.
-- Names are the ones in the block above. Anything else is an error.
+- Names are the ones in the block above, with `link` for `links`. Anything else is an error. `link` can appear any number of times; each line adds one [saved link](#saved-links).
 - Quotes around a value are optional. `~/`, `$HOME/` or `${HOME}/` at the start of a value means your home folder. Nothing else is expanded, and the file is never run as a script.
 - A bad line stops adb-link with a message naming the file, the line and the setting.
 - With `package` set, use `-a` for a run where Android should pick the app.

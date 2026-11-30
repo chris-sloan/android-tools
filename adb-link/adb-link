@@ -6,17 +6,34 @@ set -eo pipefail
 package=""    # app to send links to, e.g. com.example.app (empty = let Android pick)
 browsable=0   # 1 = add the BROWSABLE category, like a link tapped on a web page
 cold=0        # 1 = force-stop the app first, to test a cold start (needs a package)
+links=()      # links to pick from when run with no link. In the config file this
+              # is "link", one line per link, with an optional short description:
+              # link=Basket with 2 items | myapp://basket?items=2
 
 # --- Config file (overrides the defaults above; updates never touch it) -------
 # Lines of NAME=value. Blank lines and lines starting with # are skipped. A
 # value may be in "double" or 'single' quotes. A leading ~, $HOME or ${HOME}
-# becomes your home folder. Only the names in the defaults block are allowed.
+# becomes your home folder. Only the names in the defaults block are allowed,
+# with link for links. link may appear many times; each line adds one.
 # The file is read as text, never run as a script.
 die() { echo "$*" >&2; exit 1; }
 conf_file="${XDG_CONFIG_HOME:-$HOME/.config}/android-tools/adb-link.conf"
-conf_names=" package browsable cold "
+conf_names=" package browsable cold link "
 
 pkg_re='^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'
+scheme_re='^[A-Za-z][A-Za-z0-9+.-]*:'
+
+# split_link <entry>: an entry is "link" or "description | link". Sets
+# $entry_desc (empty if none) and $entry_link. Splits at the first " | ".
+split_link() {
+  entry_desc="" entry_link=$1
+  case $1 in
+    *" | "*)
+      entry_desc=${1%%" | "*} entry_link=${1#*" | "}
+      entry_desc=${entry_desc%"${entry_desc##*[![:space:]]}"}
+      entry_link=${entry_link#"${entry_link%%[![:space:]]*}"} ;;
+  esac
+}
 
 # check_setting <name> <value>: if the value is no good, print why and return 1.
 check_setting() {
@@ -25,6 +42,10 @@ check_setting() {
       [[ -z $2 || $2 =~ $pkg_re ]] ||
         { echo "package needs an app ID like com.example.app (got \"$2\")."; return 1; } ;;
     browsable | cold) [[ $2 == [01] ]] || { echo "$1 needs 0 or 1 (got \"$2\")."; return 1; } ;;
+    link)
+      split_link "$2"
+      [[ $entry_link =~ $scheme_re ]] ||
+        { echo "link needs a link starting with a scheme, e.g. myapp:// (got \"$2\")."; return 1; } ;;
   esac
 }
 
@@ -51,17 +72,19 @@ load_config() {
       '${HOME}' | '${HOME}/'*) val=$HOME${val:7} ;;
     esac
     err=$(check_setting "$name" "$val") || die "$conf_file, line $n: $err"
-    printf -v "$name" '%s' "$val"
+    if [[ $name == link ]]; then links+=("$val"); else printf -v "$name" '%s' "$val"; fi
   done < "$conf_file"
 }
 load_config
 
 usage() {
   cat <<EOF
-Usage: adb-link [-p package | -a] [-b] [-c] [-r] link
+Usage: adb-link [-p package | -a] [-b] [-c] [-r] [-s desc] [link]
 
   link        The deeplink, e.g. "myapp://product/123?ref=push" or an https URL.
               Quote it: & and ? mean something to your shell.
+              Leave it out to pick from the link= lines in the config file
+              (${#links[@]} set).
   -p package  Send the link to this app only, e.g. com.example.app
               (default: ${package:-none, Android picks the app})
   -a          Any app: ignore the package setting for this run
@@ -69,39 +92,86 @@ Usage: adb-link [-p package | -a] [-b] [-c] [-r] link
   -c          Cold start: force-stop the app first (needs a package)
   -r          Don't open it. List the apps that would, and for an https link
               with a package, that app's App Links verification state
+  -s desc     Save the link to the config file's list with this short
+              description ('' for none), then carry on. With -r it saves
+              without opening. A link already in the list isn't added twice.
   -h          Show this help
 
 Config file: $conf_file
 Settings there (package, browsable, cold) replace the defaults; options win.
+Save links to pick from, one per line, description optional:
+  link=Basket with 2 items | myapp://basket?items=2
 EOF
 }
 
 resolve_only=0
+save=0
+save_desc=""
 
-while getopts "p:abcrh" opt; do
+while getopts "p:abcrs:h" opt; do
   case $opt in
     p) package=$OPTARG ;;
     a) package="" ;;
     b) browsable=1 ;;
     c) cold=1 ;;
     r) resolve_only=1 ;;
+    s) save=1; save_desc=$OPTARG ;;
     h) usage; exit 0 ;;
     *) usage; exit 1 ;;
   esac
 done
 shift $((OPTIND - 1))
-if (( $# == 0 )); then usage >&2; exit 1; fi
+if (( save && $# == 0 )); then
+  die "-s needs the link to save, e.g. adb-link -s \"Basket\" \"myapp://basket\"."
+fi
+if (( $# == 0 && ${#links[@]} == 0 )); then
+  usage >&2
+  echo >&2
+  die "No link given, and no link= lines in $conf_file to pick from."
+fi
 if (( $# > 1 )); then
   die "Too many arguments. Quote the link: & and ? mean something to your shell."
 fi
-link=$1
+link=${1:-}
 
-[[ $link =~ ^[A-Za-z][A-Za-z0-9+.-]*: ]] ||
+[[ -z $link || $link =~ $scheme_re ]] ||
   die "\"$link\" doesn't start with a scheme, e.g. myapp:// or https://."
 [[ -z $package || $package =~ $pkg_re ]] ||
   die "-p needs an app ID like com.example.app (got \"$package\")."
 (( cold == 0 || resolve_only == 1 )) || [[ -n $package ]] ||
   die "-c needs a package: use -p, or set package= in $conf_file."
+
+# --- Save the link (-s) ----------------------------------------------------------
+# Appends one link= line to the config file, in the form load_config reads
+# back. Done before anything touches the device, so the link is kept even if
+# no device is connected.
+nl=$'\n'
+save_link() {
+  local d=$save_desc entry e
+  d=${d#"${d%%[![:space:]]*}"}
+  d=${d%"${d##*[![:space:]]}"}
+  case $d$link in *"$nl"* | *$'\r'*) die "-s: the description and link must be on one line." ;; esac
+  case $d in *" | "*) die "-s: the description can't contain \" | \"; that separates it from the link." ;; esac
+  case $d in [\"\'~\$]*) die "-s: the description can't start with \" ' ~ or \$." ;; esac
+  [[ -n $d || $link != *" | "* ]] || die "-s: a link containing \" | \" needs a description."
+  for e in "${links[@]}"; do
+    split_link "$e"
+    if [[ $entry_link == "$link" ]]; then
+      echo "Already saved in $conf_file${entry_desc:+ as \"$entry_desc\"}."
+      return 0
+    fi
+  done
+  entry=$link
+  [[ -z $d ]] || entry="$d | $link"
+  mkdir -p "$(dirname "$conf_file")" || die "Couldn't make $(dirname "$conf_file")."
+  # Start on a new line if the file doesn't end with one.
+  if [[ -s $conf_file && $(tail -c 1 "$conf_file" | od -An -c | tr -d ' ') != '\n' ]]; then
+    echo >> "$conf_file" || die "Couldn't write to $conf_file."
+  fi
+  printf 'link=%s\n' "$entry" >> "$conf_file" || die "Couldn't write to $conf_file."
+  echo "Saved to $conf_file${d:+ as \"$d\"}."
+}
+(( save == 0 )) || save_link
 
 command -v adb >/dev/null || die "adb not found on PATH."
 
@@ -124,6 +194,39 @@ fzf_pick() {
   line=$(awk '{ print NR "\t" $0 }' | fzf "${args[@]}") || return 1
   picked=${line%%"$tab"*}
 }
+
+# --- Pick a saved link (no link given) -------------------------------------------
+if [[ -z $link ]]; then
+  # Descriptions are padded to the longest one, so the links line up.
+  width=0
+  for e in "${links[@]}"; do
+    split_link "$e"
+    (( ${#entry_desc} > width )) && width=${#entry_desc}
+  done
+  labels=()
+  for e in "${links[@]}"; do
+    split_link "$e"
+    if (( width == 0 )); then labels+=("$entry_link")
+    else labels+=("$(printf '%-*s  %s' "$width" "$entry_desc" "$entry_link")"); fi
+  done
+  picked=""
+  if use_fzf; then
+    fzf_pick "Link" "Select a link" < <(printf '%s\n' "${labels[@]}") || die "No link selected."
+  else
+    echo "Select a link:"
+    PS3="> "
+    select _ in "${labels[@]}"; do
+      if [[ $REPLY =~ ^[0-9]+$ ]] && (( REPLY >= 1 && REPLY <= ${#links[@]} )); then
+        picked=$REPLY
+        break
+      fi
+    done
+    [[ -n $picked ]] || exit 1
+  fi
+  split_link "${links[picked-1]}"
+  link=$entry_link
+  echo "Link: $link"
+fi
 
 # --- Pick a device -----------------------------------------------------------
 serials=()
@@ -186,11 +289,11 @@ if (( resolve_only )); then
   printf '%s\n' "$found"
   if [[ $link =~ ^[Hh][Tt][Tt][Pp][Ss]?: ]]; then
     if [[ -n $package ]]; then
-      links=$(dev shell pm get-app-links "$package" 2>&1 | tr -d '\r') || true
+      app_links=$(dev shell pm get-app-links "$package" 2>&1 | tr -d '\r') || true
       echo
-      if [[ -n $links ]]; then
+      if [[ -n $app_links ]]; then
         echo "App Links verification for $package:"
-        printf '%s\n' "$links"
+        printf '%s\n' "$app_links"
       else
         echo "$package has no App Links domains (or this Android is older than 12)."
       fi
