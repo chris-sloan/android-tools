@@ -21,6 +21,7 @@
 #   FAKE_ADB_CAPFAIL    set: screencap exits 1
 #   FAKE_ADB_REC_SECS   how long the fake screenrecord runs unless stopped (1)
 #   FAKE_ADB_PULL_FAIL  set: 'adb pull' fails
+#   FAKE_ADB_NOPIDOF    set: 'pidof screenrecord' never finds it
 #   FAKE_ADB_AM         what 'am start -W' reports: ok (default), cold, top,
 #                       chooser, error, other-error, silent
 #   FAKE_ADB_AM_EXIT    exit code of 'am start' (default 0, or 1 for error)
@@ -76,6 +77,14 @@ case "$*" in
     trap 'kill "$child" 2>/dev/null; echo stopped-by-signal >> "$state/rec.events"; exit 0' TERM
     wait "$child"
     echo ended-by-itself >> "$state/rec.events" ;;
+  "shell pidof screenrecord")
+    # Written by hand: the fake screenrecord's pid while it runs (as adb-link
+    # -R checks for). The real command prints the pid, or nothing and exits 1.
+    if [[ -z $FAKE_ADB_NOPIDOF && -f $state/rec.pid ]] && kill -0 "$(cat "$state/rec.pid")" 2>/dev/null; then
+      printf '%s\r\n' "$(cat "$state/rec.pid")"
+    else
+      exit 1
+    fi ;;
   "shell pkill -INT screenrecord")
     # Written by hand. The real command sends SIGINT on the device. The fake
     # sends TERM to the fake screenrecord (see above).

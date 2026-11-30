@@ -8,7 +8,7 @@ A set of simple quality of life Android helper tools.
 | --- | --- | --- |
 | [adb-record](adb-record/README.md) | Record an Android screen with taps shown, then pull the video to your Mac. | `adb-record checkout-crash`, then press Enter to stop |
 | [adb-shot](adb-shot/README.md) | Screenshot an Android screen to your Mac and the clipboard. | `adb-shot basket-overlap` |
-| [adb-link](adb-link/README.md) | Fire a deeplink at an Android device and see which app and screen opened it, or why nothing did. Save links you use often and pick from them. | `adb-link "myapp://product/123"`, or `adb-link` to pick a saved one |
+| [adb-link](adb-link/README.md) | Fire a deeplink at an Android device and see which app and screen opened it, or why nothing did. Save links you use often and pick from them. Record the screen while the link opens. | `adb-link "myapp://product/123"`, or `adb-link` to pick a saved one |
 | [vid-tool](vid-tool/README.md) | Fix, shrink, compress and trim a video, for example to get a screen recording under an upload limit. | `vid-tool`, then pick a video and what to do |
 | [doc-tool](doc-tool/README.md) | Find out-of-date Markdown pages in a git folder, such as a wiki, by when git says each was last edited, and open them in glow. | `doc-tool ~/wiki`, then pick what to see |
 
@@ -37,6 +37,7 @@ adb-link -r -p com.example.app "https://example.com/"   # which apps would open 
 adb-link -s "Basket, 2 items" "myapp://basket?items=2"   # save it to your list, then fire it
 adb-link -r -s "Basket, 2 items" "myapp://basket?items=2"   # save it without opening; just list the apps that would
 adb-link                                       # pick from your saved links
+adb-link -R -c -p com.example.app "myapp://basket"   # record the screen while it opens; Enter stops
 adb-link -a -b -c -r -s "Offers" -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
 
 vid-tool                       # pick a video from the Desktop, then pick from a menu

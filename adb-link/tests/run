@@ -18,6 +18,11 @@
 # the tool through tests/tty.exp with the fake fzf first on PATH. Without
 # expect they print a SKIP line.
 #
+# The -R checks run the real adb-record (through a wrapper that uses /bin/bash)
+# against the same fake adb. They wait for the fake recording, so they take a
+# few seconds each. Stopping -R with Ctrl+C is not tested, for the reason given
+# in adb-record/tests/run; stopping with Enter is.
+#
 # Floor points: 1 to 4 are met. Point 5 is met by the top-level tests/run,
 # which runs bash -n and shellcheck on this script.
 
@@ -38,14 +43,22 @@ conf="$XDG_CONFIG_HOME/android-tools/adb-link.conf"
 
 export ANDROID_TOOLS_NO_FZF=1 FAKE_FZF_LOG="$work/fzf.log"
 
+# -R runs adb-record from PATH. This wrapper runs the real one under /bin/bash
+# (bash 3.2), with the same fake adb.
+mkdir -p "$work/bin"
+printf '#!/bin/bash\nexec /bin/bash %q "$@"\n' "$here/../../adb-record/adb-record" > "$work/bin/adb-record"
+chmod +x "$work/bin/adb-record"
+export PATH="$work/bin:$PATH"
+
 # --- Helpers ----------------------------------------------------------------------
 pass=0; fail=0; skip=0
 out=""
-# run <label> <expected exit code> <command...>. Standard input is INPUT (printf %b).
+# run <label> <expected exit code> <command...>. Standard input is INPUT
+# (printf %b), sent after DELAY seconds if set.
 run() {
   local label=$1 want=$2 code r; shift 2
-  : > "$FAKE_LOG"; : > "$FAKE_FZF_LOG"; rm -f "$work/fzf.count"
-  out=$(printf '%b' "$INPUT" | "$@" 2>&1); code=$?
+  : > "$FAKE_LOG"; : > "$FAKE_FZF_LOG"; rm -f "$work/fzf.count" "$work/rec.pid" "$work/rec.events"
+  out=$( { [[ -n $DELAY ]] && sleep "$DELAY"; printf '%b' "$INPUT"; } | "$@" 2>&1 ); code=$?
   if [[ $code == "$want" ]]; then pass=$((pass+1)); r=PASS; else fail=$((fail+1)); r=FAIL; fi
   echo "=== $r [$label] exit=$code (want $want)"
   sed 's/^/    /' <<<"$out"
@@ -66,6 +79,9 @@ check() {
 }
 has() { grep -qF -- "$1" <<<"$out"; }
 logged() { grep -qF -- "$1" "$FAKE_LOG"; }
+# line <text>: the number of the first fake adb call containing it (99999 if none).
+line() { local n; n=$(grep -nF -- "$1" "$FAKE_LOG" | head -n 1 | cut -d: -f1); echo "${n:-99999}"; }
+desk="$HOME/Desktop"
 T() { /bin/bash "$tool" "$@"; }
 two=$'SERIALAAA\tdevice\nSERIALBBB\tdevice\n'
 # shellcheck disable=SC2034  # used inside the single-quoted strings that check evaluates
@@ -247,6 +263,56 @@ check 'has "needs a description"'
 run "-s: link without a scheme" 1 T -s Basket basket;    check 'has "doesn'"'"'t start with a scheme"'
 check '! grep -q "myapp://x\|basket$" "$conf"'
 rm -f "$conf"
+
+# --- Recording (-R) ----------------------------------------------------------------------
+# These run the real adb-record (through the wrapper above) against the fake
+# adb. Each waits for the fake recording to start, so each takes a few seconds.
+run "-R with -r" 1 T -R -r myapp://a;                    check 'has "-R records the link opening, and -r opens nothing." && [[ ! -s $FAKE_LOG ]]'
+run "-R without adb-record on PATH" 1 env PATH="$shared" /bin/bash "$tool" -R myapp://a
+check 'has "-R needs adb-record on PATH."'
+FAKE_ADB_DEVICES=$two run "-R with two devices" 1 T -R myapp://a
+check 'has "-R needs exactly one connected device for now, and 2 are connected." && ! logged "screenrecord" && ! logged "am start"'
+run "-h shows -R" 0 T -h;                                check 'has "-R          Record the screen"'
+
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R records, sends the link, Enter stops" 0 T -R 'myapp://product/1'
+check 'has "Recording Pixel 9 Pro" && has "Sending myapp://product/1" && has "Opened in com.example.app/.LinkActivity, warm start"'
+check '(( $(line "shell screenrecord") < $(line "am start") && $(line "am start") < $(line "pkill -INT screenrecord") ))'
+check 'has "Saved: " && ls "$desk" | grep -q "^screenrecord-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk"
+
+setconf 'link=Basket, 2 items | myapp://basket?items=2'
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R names the video after the saved description" 0 T -R 'myapp://basket?items=2'
+check 'ls "$desk" | grep -q "^basket-2-items-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk"
+INPUT='1\n' FAKE_ADB_REC_SECS=3 run "-R on a picked saved link" 0 T -R
+check 'has "Link: myapp://basket?items=2" && logged "am start" && ls "$desk" | grep -q "^basket-2-items-Pixel-9-Pro-"'
+rm -rf "$desk"
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R -s names the video after the new description" 0 T -R -s "  Home (logged out)!" myapp://home
+check 'has "Saved to" && ls "$desk" | grep -q "^home-logged-out-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk"
+setconf 'link=!!! | myapp://sym'
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: a description with no letters or digits keeps the usual name" 0 T -R myapp://sym
+check 'ls "$desk" | grep -q "^screenrecord-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk" "$conf"
+
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R -c force-stops before recording" 0 T -R -c -p com.example.app myapp://a
+check '(( $(line "force-stop") < $(line "shell screenrecord") ))'
+# Enter comes once the recording has started, but inside the one second
+# adb-link waits before sending.
+DELAY=0.5 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: Enter before the link is sent" 1 T -R myapp://a
+check 'has "Recording stopped before the link was sent." && ! logged "am start" && has "Saved: "'
+check '(( $(grep -c "Recording stopped before" <<<"$out") == 1 ))'
+FAKE_ADB_NOPIDOF=1 DELAY=12 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: recording never seen on the device" 1 T -R myapp://a
+check 'has "Recording didn'"'"'t start within 10 seconds, so the link wasn'"'"'t sent." && ! logged "am start"'
+check '! has "Recording stopped before"'
+FAKE_ADB_AM=error DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: nothing opens the link" 1 T -R myapp://a
+check 'has "Nothing opened it: no installed app handles this link." && has "Saved: "'
+mkdir -p "$XDG_CONFIG_HOME/android-tools"
+printf 'speed=3\n' > "$XDG_CONFIG_HOME/android-tools/adb-record.conf"
+run "-R: adb-record fails" 1 T -R myapp://a
+check 'has "unknown setting \"speed\"" && has "adb-record failed (exit 1)." && ! logged "am start" && ! has "Recording stopped"'
+rm -f "$XDG_CONFIG_HOME/android-tools/adb-record.conf"
+rm -rf "$desk"
 
 # --- Lint -------------------------------------------------------------------------------
 run "bash -n" 0 bash -n "$tool"

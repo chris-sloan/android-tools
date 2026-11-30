@@ -9,7 +9,7 @@ adb-link "myapp://product/123?ref=push"
 ## Usage
 
 ```
-adb-link [-p package | -a] [-b] [-c] [-r] [-s desc] [link]
+adb-link [-p package | -a] [-b] [-c] [-r | -R] [-s desc] [link]
 ```
 
 | Option | What it does | Default |
@@ -20,6 +20,7 @@ adb-link [-p package | -a] [-b] [-c] [-r] [-s desc] [link]
 | `-b` | Add the `BROWSABLE` category, as when a link is tapped on a web page. | Off |
 | `-c` | Cold start: force-stop the app first. Needs a package. | Off |
 | `-r` | Don't open the link. List the apps that would, and for an `https` link with `-p`, that app's App Links verification state. | |
+| `-R` | [Record the screen](#recording-the-screen) with adb-record while the link opens. Press Enter (or Ctrl+C) to stop. Needs exactly one connected device. | |
 | `-s desc` | Save the link to your list with a short description (`''` for none), then carry on. With `-r` it saves without opening. | |
 | `-h` | Show help. | |
 
@@ -36,10 +37,11 @@ adb-link -r "https://example.com/offers/summer"         # which apps would open 
 adb-link -r -p com.example.app "https://example.com/"   # plus App Links verification
 adb-link -s "Basket, 2 items" "myapp://basket?items=2"  # save it to your list, then fire it
 adb-link                                                # pick a saved link
+adb-link -R -c -p com.example.app "myapp://basket"      # record the screen while it opens
 adb-link -a -b -c -r -s "Offers" -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
 ```
 
-`-a` and `-p` together: the last one wins. `-c` is ignored with `-r`, since nothing is opened.
+`-a` and `-p` together: the last one wins. `-c` is ignored with `-r`, since nothing is opened. `-r` and `-R` can't be used together.
 
 ## What you see
 
@@ -99,6 +101,30 @@ adb-link -r -s "Basket, 2 items" "myapp://basket?items=2"  # save, only list the
 - A link that is already in the list is not added again. adb-link says so and shows its description.
 - The description can't contain ` | ` or start with `"`, `'`, `~` or `$`, since those would be read differently from the file.
 - To change or remove a saved link, edit the file. `adb-link -h` prints its path.
+
+## Recording the screen
+
+`-R` records the screen with [adb-record](../adb-record/README.md) while the link opens, so you get a video of the transition:
+
+```bash
+adb-link -R "myapp://basket"                         # record, send the link, press Enter to stop
+adb-link -R -c -p com.example.app "myapp://basket"   # the same, from a cold start
+adb-link -R                                          # pick a saved link, then record it
+```
+
+1. With `-c`, the app is force-stopped first, so the video starts with it closed.
+2. adb-record starts recording. Once `screenrecord` is running on the device, adb-link waits one more second, so the video shows the screen before the link, then sends it and prints the usual report.
+3. Press **Enter** (or **Ctrl+C**) when you've seen enough. adb-record pulls the video to your Mac and deletes it from the device.
+
+**The video's name** comes from the link's saved description, in place of adb-record's `screenrecord` prefix. For a link saved as `Basket, 2 items`, the video is `basket-2-items-<model>-<timestamp>.mp4`. The description is lowercased, and anything other than letters and digits becomes `-`. A description given with `-s` counts too. A link with no description gets adb-record's usual name, `screenrecord-<model>-<timestamp>.mp4`.
+
+**Video settings** (show taps, time limit, where it's saved) come from adb-record's built-in defaults and [config file](../adb-record/README.md#config-file). adb-link has no options of its own for them.
+
+Limits:
+
+- **One device only.** `-R` stops with an error if more than one device is connected, because adb-record would show its own device picker and could record a different device. [Issue #23](https://github.com/chris-sloan/android-tools/issues/23) tracks lifting this.
+- **adb-record must be on your PATH.** `install.sh` links it alongside adb-link.
+- If you stop the recording before the link is sent, adb-link says so, keeps the video and exits 1. It also exits 1 if nothing opened the link, after saving the video.
 
 ## How it works
 
@@ -164,4 +190,6 @@ link=Logged-out home | myapp://home?guest=1
 | `Too many arguments` | The link wasn't quoted. Put it in double quotes. |
 | `Nothing opened it: no installed app handles this link` | Check the scheme, host and path against the app's `<intent-filter>`. With `-p`, check the app is installed. `adb-link -r` lists what matches. |
 | An `https` link opens the browser, not the app | The app isn't a verified App Link for that domain. Run `adb-link -r -p <package> <url>`. |
+| `-R needs exactly one connected device for now` | Disconnect the other devices (or stop other emulators) and try again. |
+| `-R needs adb-record on PATH` | Run `install.sh` from the Toolbox folder. |
 | Works from adb-link, fails when tapped on a web page | The intent filter is missing `android.intent.category.BROWSABLE`. Retry with `-b` to confirm. |

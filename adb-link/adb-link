@@ -79,7 +79,7 @@ load_config
 
 usage() {
   cat <<EOF
-Usage: adb-link [-p package | -a] [-b] [-c] [-r] [-s desc] [link]
+Usage: adb-link [-p package | -a] [-b] [-c] [-r | -R] [-s desc] [link]
 
   link        The deeplink, e.g. "myapp://product/123?ref=push" or an https URL.
               Quote it: & and ? mean something to your shell.
@@ -92,6 +92,9 @@ Usage: adb-link [-p package | -a] [-b] [-c] [-r] [-s desc] [link]
   -c          Cold start: force-stop the app first (needs a package)
   -r          Don't open it. List the apps that would, and for an https link
               with a package, that app's App Links verification state
+  -R          Record the screen with adb-record while the link opens. Press
+              Enter (or Ctrl+C) to stop. Video settings come from adb-record's
+              config file. Needs exactly one connected device
   -s desc     Save the link to the config file's list with this short
               description ('' for none), then carry on. With -r it saves
               without opening. A link already in the list isn't added twice.
@@ -105,16 +108,18 @@ EOF
 }
 
 resolve_only=0
+record=0
 save=0
 save_desc=""
 
-while getopts "p:abcrs:h" opt; do
+while getopts "p:abcrRs:h" opt; do
   case $opt in
     p) package=$OPTARG ;;
     a) package="" ;;
     b) browsable=1 ;;
     c) cold=1 ;;
     r) resolve_only=1 ;;
+    R) record=1 ;;
     s) save=1; save_desc=$OPTARG ;;
     h) usage; exit 0 ;;
     *) usage; exit 1 ;;
@@ -140,6 +145,8 @@ link=${1:-}
   die "-p needs an app ID like com.example.app (got \"$package\")."
 (( cold == 0 || resolve_only == 1 )) || [[ -n $package ]] ||
   die "-c needs a package: use -p, or set package= in $conf_file."
+(( record == 0 || resolve_only == 0 )) ||
+  die "-R records the link opening, and -r opens nothing. Use one or the other."
 
 # --- Save the link (-s) ----------------------------------------------------------
 # Appends one link= line to the config file, in the form load_config reads
@@ -174,6 +181,8 @@ save_link() {
 (( save == 0 )) || save_link
 
 command -v adb >/dev/null || die "adb not found on PATH."
+(( record == 0 )) || command -v adb-record >/dev/null ||
+  die "-R needs adb-record on PATH. Run install.sh from the Toolbox folder."
 
 # --- fzf pickers ---------------------------------------------------------------
 # With fzf installed and a terminal on standard input and standard error, a
@@ -238,6 +247,10 @@ model_of() { adb -s "$1" shell getprop ro.product.model | tr -d '\r'; }
 
 if (( ${#serials[@]} == 0 )); then
   die "No devices connected (check 'adb devices' for unauthorized ones)."
+elif (( record && ${#serials[@]} > 1 )); then
+  # adb-record runs its own device picker, and can't yet be told which device
+  # to use, so it could record a different one (issue #23).
+  die "-R needs exactly one connected device for now, and ${#serials[@]} are connected."
 elif (( ${#serials[@]} == 1 )); then
   serial=${serials[0]}
 else
@@ -312,39 +325,130 @@ if (( cold )); then
   echo "Stopped $package first (cold start)."
 fi
 
-code=0
-out=$(dev shell "am start -W $intent" 2>&1 | tr -d '\r') || code=$?
-printf '%s\n' "$out"
-echo
+# fire_link: send the link, print Android's report and a summary line.
+# Returns 1 if nothing opened it.
+fire_link() {
+  local code=0 out activity state total detail
+  out=$(dev shell "am start -W $intent" 2>&1 | tr -d '\r') || code=$?
+  printf '%s\n' "$out"
+  echo
 
-val() { awk -v k="$1:" '$1 == k { sub(/^[^:]*: */, ""); print; exit }' <<<"$out"; }
-activity=$(val Activity)
+  val() { awk -v k="$1:" '$1 == k { sub(/^[^:]*: */, ""); print; exit }' <<<"$out"; }
+  activity=$(val Activity)
 
-# Older Android versions exit 0 even when nothing started, so read the output.
-if grep -q '^Error' <<<"$out"; then
-  if grep -q 'unable to resolve Intent' <<<"$out"; then
-    echo "Nothing opened it: no installed app${package:+ called $package} handles this link."
-    echo "Check the scheme and host against the app's intent filters, or try adb-link -r."
+  # Older Android versions exit 0 even when nothing started, so read the output.
+  if grep -q '^Error' <<<"$out"; then
+    if grep -q 'unable to resolve Intent' <<<"$out"; then
+      echo "Nothing opened it: no installed app${package:+ called $package} handles this link."
+      echo "Check the scheme and host against the app's intent filters, or try adb-link -r."
+    else
+      echo "Nothing opened it. See the error above."
+    fi
+    return 1
+  elif (( code != 0 )); then
+    echo "am start failed (exit $code)."
+    return 1
+  elif [[ $activity == */com.android.internal.app.ResolverActivity || $activity == */com.android.internal.app.ChooserActivity ]]; then
+    echo "Android showed the app chooser: more than one app handles this link and none is the default."
+  elif [[ -n $activity ]]; then
+    state=$(val LaunchState)
+    total=$(val TotalTime)
+    detail=""
+    case $state in
+      COLD | WARM | HOT) detail=", $(tr '[:upper:]' '[:lower:]' <<<"$state") start" ;;
+      UNKNOWN*) detail=", app was already open (link sent to the running screen)" ;;
+    esac
+    [[ -n $total ]] && detail="$detail, ${total} ms"
+    echo "Opened in $activity$detail."
   else
-    echo "Nothing opened it. See the error above."
+    echo "Sent. am start didn't say which screen opened; check the device."
   fi
-  exit 1
-elif (( code != 0 )); then
-  echo "am start failed (exit $code)."
-  exit 1
-elif [[ $activity == */com.android.internal.app.ResolverActivity || $activity == */com.android.internal.app.ChooserActivity ]]; then
-  echo "Android showed the app chooser: more than one app handles this link and none is the default."
-elif [[ -n $activity ]]; then
-  state=$(val LaunchState)
-  total=$(val TotalTime)
-  detail=""
-  case $state in
-    COLD | WARM | HOT) detail=", $(tr '[:upper:]' '[:lower:]' <<<"$state") start" ;;
-    UNKNOWN*) detail=", app was already open (link sent to the running screen)" ;;
-  esac
-  [[ -n $total ]] && detail="$detail, ${total} ms"
-  echo "Opened in $activity$detail."
-else
-  echo "Sent. am start didn't say which screen opened; check the device."
+  return 0
+}
+
+if (( record == 0 )); then
+  fire_link || exit 1
+  exit 0
 fi
-exit 0
+
+# --- Record while firing (-R) --------------------------------------------------
+# adb-record runs in the foreground, so its own Enter and Ctrl+C handling works
+# as usual. The link is sent from a background job once screenrecord is running
+# on the device. (A background job in a script gets /dev/null as its input and
+# ignores Ctrl+C, so adb-record can't be the background one.)
+
+# The video is named after the saved link's description, in place of
+# adb-record's "screenrecord" prefix: basket-2-items-<model>-<timestamp>.mp4.
+# With no description, adb-record picks its usual name.
+label=""
+for e in "${links[@]}"; do
+  split_link "$e"
+  if [[ $entry_link == "$link" ]]; then label=$entry_desc; break; fi
+done
+[[ -n $label || $save == 0 ]] || label=$save_desc   # just saved with -s
+slug=$(printf '%s' "$label" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-')
+slug=${slug#-}
+slug=${slug%-}
+rec_args=()
+if [[ -n $slug ]]; then
+  model=$(model_of "$serial")
+  rec_args=("$slug-${model// /-}-$(date +%Y%m%d-%H%M%S)")
+fi
+
+rec_tmp=$(mktemp -d)
+sent="$rec_tmp/sent"   # made just before the link is sent
+fire_pid=""
+cleanup() {
+  [[ -z $fire_pid ]] || kill "$fire_pid" 2>/dev/null || true
+  rm -rf "$rec_tmp"
+}
+trap cleanup EXIT
+
+recording() { [[ -n $(dev shell pidof screenrecord 2>/dev/null | tr -d '\r') ]]; }
+
+# fire_when_recording: wait up to 10 seconds for screenrecord to start, give it
+# a second so the video shows the screen before the link, then send the link.
+fire_when_recording() {
+  local tries=0
+  until recording; do
+    tries=$((tries + 1))
+    if (( tries > 20 )); then
+      echo "Recording didn't start within 10 seconds, so the link wasn't sent."
+      return 1
+    fi
+    sleep 0.5
+  done
+  sleep 1
+  if ! recording; then
+    echo "Recording stopped before the link was sent."
+    return 1
+  fi
+  : > "$sent"
+  echo "Sending $link"
+  fire_link
+}
+
+fire_when_recording &
+fire_pid=$!
+
+rec_code=0
+adb-record "${rec_args[@]}" || rec_code=$?
+
+fire_code=0
+if [[ -e $sent ]]; then
+  wait "$fire_pid" || fire_code=$?
+else
+  # The link hasn't been sent, and now there's nothing recording it.
+  if kill "$fire_pid" 2>/dev/null && (( rec_code == 0 )); then
+    echo "Recording stopped before the link was sent."
+  fi
+  wait "$fire_pid" 2>/dev/null || true
+  fire_code=1
+fi
+fire_pid=""
+
+if (( rec_code != 0 )); then
+  echo "adb-record failed (exit $rec_code). See above." >&2
+  exit "$rec_code"
+fi
+exit "$fire_code"
