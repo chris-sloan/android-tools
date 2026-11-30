@@ -1,0 +1,324 @@
+#!/bin/bash
+# Tests for adb-link. Needs nothing installed: adb is replaced with the shared
+# fake (tests/fakes/adb at the top of the repo), which logs how it was called,
+# so nothing reaches a device. HOME points into a temp folder, which is removed
+# on exit. Runs adb-link under /bin/bash, which on macOS is bash 3.2.
+#
+#   adb-link/tests/run
+#
+# The fake's am start and pm replies were copied from a real device, except
+# where the fake says otherwise. The device's shell is not run here, so these
+# tests check the command line adb-link sends (including how the link is
+# quoted), not how a real shell splits it. That quoting was checked by hand on
+# a Pixel 9 Pro Fold (Android 17) with a link holding ' and &.
+#
+# The device picker uses fzf when fzf is on PATH and standard input and error
+# are terminals. This script hides fzf from every other check by setting
+# ANDROID_TOOLS_NO_FZF=1, and the fzf checks turn it back on. Those checks run
+# the tool through tests/tty.exp with the fake fzf first on PATH. Without
+# expect they print a SKIP line.
+#
+# The -R checks run the real adb-record (through a wrapper that uses /bin/bash)
+# against the same fake adb. They wait for the fake recording, so they take a
+# few seconds each. Stopping -R with Ctrl+C is not tested, for the reason given
+# in adb-record/tests/run; stopping with Enter is.
+#
+# Floor points: 1 to 4 are met. Point 5 is met by the top-level tests/run,
+# which runs bash -n and shellcheck on this script.
+
+here=$(cd "$(dirname "$0")" && pwd)
+tool="$here/../adb-link"
+shared="$here/../../tests/fakes"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/empty" "$work/home"
+cd "$work" || exit 1
+export HOME="$work/home"
+export FAKE_LOG="$work/fake.log" FAKE_STATE="$work"
+export PATH="$shared:$PATH"
+# The tool reads its config from here, never from the real ~/.config.
+export XDG_CONFIG_HOME="$work/config"
+conf="$XDG_CONFIG_HOME/android-tools/adb-link.conf"
+
+export ANDROID_TOOLS_NO_FZF=1 FAKE_FZF_LOG="$work/fzf.log"
+
+# -R runs adb-record from PATH. This wrapper runs the real one under /bin/bash
+# (bash 3.2), with the same fake adb.
+mkdir -p "$work/bin"
+printf '#!/bin/bash\nexec /bin/bash %q "$@"\n' "$here/../../adb-record/adb-record" > "$work/bin/adb-record"
+chmod +x "$work/bin/adb-record"
+export PATH="$work/bin:$PATH"
+
+# --- Helpers ----------------------------------------------------------------------
+pass=0; fail=0; skip=0
+out=""
+# run <label> <expected exit code> <command...>. Standard input is INPUT
+# (printf %b), sent after DELAY seconds if set.
+run() {
+  local label=$1 want=$2 code r; shift 2
+  : > "$FAKE_LOG"; : > "$FAKE_FZF_LOG"; rm -f "$work/fzf.count" "$work/rec.pid" "$work/rec.events"
+  out=$( { [[ -n $DELAY ]] && sleep "$DELAY"; printf '%b' "$INPUT"; } | "$@" 2>&1 ); code=$?
+  if [[ $code == "$want" ]]; then pass=$((pass+1)); r=PASS; else fail=$((fail+1)); r=FAIL; fi
+  echo "=== $r [$label] exit=$code (want $want)"
+  sed 's/^/    /' <<<"$out"
+}
+# trun: like run, but on a terminal (through expect). A command of T means the tool.
+trun() {
+  local label=$1 want=$2 code r; shift 2
+  if [[ $1 == T ]]; then shift; set -- /bin/bash "$tool" "$@"; fi
+  : > "$FAKE_LOG"; : > "$FAKE_FZF_LOG"; rm -f "$work/fzf.count"
+  out=$(/usr/bin/expect "$here/../../tests/tty.exp" "$@" 2>&1 </dev/null); code=$?
+  out=${out//$'\r'/}
+  if [[ $code == "$want" ]]; then pass=$((pass+1)); r=PASS; else fail=$((fail+1)); r=FAIL; fi
+  echo "=== $r [$label] exit=$code (want $want)"
+  sed 's/^/    /' <<<"$out"
+}
+check() {
+  if eval "$1"; then pass=$((pass+1)); echo "    PASS $1"; else fail=$((fail+1)); echo "    FAIL $1"; fi
+}
+has() { grep -qF -- "$1" <<<"$out"; }
+logged() { grep -qF -- "$1" "$FAKE_LOG"; }
+# line <text>: the number of the first fake adb call containing it (99999 if none).
+line() { local n; n=$(grep -nF -- "$1" "$FAKE_LOG" | head -n 1 | cut -d: -f1); echo "${n:-99999}"; }
+desk="$HOME/Desktop"
+T() { /bin/bash "$tool" "$@"; }
+two=$'SERIALAAA\tdevice\nSERIALBBB\tdevice\n'
+# shellcheck disable=SC2034  # used inside the single-quoted strings that check evaluates
+tab=$'\t'
+# shellcheck disable=SC2034  # used inside the single-quoted strings that check evaluates
+view='am start -W -a android.intent.action.VIEW'
+
+# --- Help and argument errors -------------------------------------------------------
+run "help" 0 T -h;                                       check 'has "Usage: adb-link"'
+run "unknown option" 1 T -z x://y;                       check 'has "Usage: adb-link"'
+run "no link, no saved links" 1 T
+check 'has "Usage: adb-link" && has "No link given, and no link= lines in $conf to pick from." && [[ ! -s $FAKE_LOG ]]'
+run "too many arguments" 1 T 'myapp://a?x=1' b=2;        check 'has "Too many arguments. Quote the link"'
+run "no scheme" 1 T example.com/page;                    check 'has "doesn'"'"'t start with a scheme" && [[ ! -s $FAKE_LOG ]]'
+run "bad -p" 1 T -p 'com.x; rm' myapp://a;               check 'has "-p needs an app ID" && [[ ! -s $FAKE_LOG ]]'
+run "-p with one word" 1 T -p chrome myapp://a;          check 'has "-p needs an app ID"'
+run "-c needs a package" 1 T -c myapp://a;               check 'has "-c needs a package" && [[ ! -s $FAKE_LOG ]]'
+run "no adb on PATH" 1 env PATH="$work/empty" /bin/bash "$tool" myapp://a
+check 'has "adb not found on PATH."'
+FAKE_ADB_DEVICES='' run "no devices" 1 T myapp://a;      check 'has "No devices connected"'
+FAKE_ADB_DEVICES=$'SERIALAAA\tunauthorized\n' run "only an unauthorized device" 1 T myapp://a
+check 'has "No devices connected"'
+
+# --- Firing a link --------------------------------------------------------------------
+run "opens, warm" 0 T 'myapp://product/1'
+check 'logged "adb -s emulator-5554 shell $view -d '"'"'myapp://product/1'"'"'"'
+check 'has "Status: ok" && has "Opened in com.example.app/.LinkActivity, warm start, 178 ms."'
+check '! logged "force-stop" && ! logged "BROWSABLE"'
+run "& ? # and spaces stay inside the quotes" 0 T 'myapp://p?a=1&b=two words#frag'
+check 'logged "-d '"'"'myapp://p?a=1&b=two words#frag'"'"'"'
+run "a quote in the link is escaped for the device shell" 0 T "myapp://it's"
+check 'logged "-d '"'"'myapp://it'"'"'\\'"'"''"'"'s'"'"'"'
+run "-p sends it to one app" 0 T -p com.example.app myapp://a
+check 'logged "$view -d '"'"'myapp://a'"'"' com.example.app"'
+run "-b adds BROWSABLE" 0 T -b https://example.com/
+check 'logged "$view -c android.intent.category.BROWSABLE -d '"'"'https://example.com/'"'"'"'
+FAKE_ADB_AM=cold run "-c force-stops first" 0 T -c -p com.example.app myapp://a
+check 'logged "shell am force-stop com.example.app" && has "Stopped com.example.app first (cold start)."'
+check 'has ", cold start, 178 ms." && [[ $(grep -n force-stop "$FAKE_LOG" | cut -d: -f1) -lt $(grep -n "am start" "$FAKE_LOG" | cut -d: -f1) ]]'
+FAKE_ADB_AM=top run "app already open" 0 T myapp://a
+check 'has "app was already open (link sent to the running screen)" && ! has " ms."'
+FAKE_ADB_AM=chooser run "chooser shown" 0 T https://example.com/
+check 'has "Android showed the app chooser"'
+FAKE_ADB_AM=silent run "no Activity line" 0 T myapp://a; check 'has "didn'"'"'t say which screen opened"'
+
+# --- Failures -------------------------------------------------------------------------
+FAKE_ADB_AM=error run "no app handles it" 1 T myapp://a
+check 'has "unable to resolve Intent" && has "Nothing opened it: no installed app handles this link."'
+FAKE_ADB_AM=error run "no app handles it, with -p" 1 T -p com.nosuch.app myapp://a
+check 'has "no installed app called com.nosuch.app handles this link."'
+FAKE_ADB_AM=error FAKE_ADB_AM_EXIT=0 run "older Android: error but exit 0" 1 T myapp://a
+check 'has "Nothing opened it"'
+FAKE_ADB_AM=other-error run "some other error" 1 T myapp://a
+check 'has "Nothing opened it. See the error above."'
+FAKE_ADB_AM_EXIT=3 run "am exits non-zero with no error line" 1 T myapp://a
+check 'has "am start failed (exit 3)."'
+
+# --- Resolve only (-r) ------------------------------------------------------------------
+run "-r lists the handler, opens nothing" 0 T -r myapp://a
+check 'has "Would open in:" && has "  com.example.app/.LinkActivity" && ! logged "am start"'
+check 'logged "shell pm query-activities --brief -a android.intent.action.VIEW -d '"'"'myapp://a'"'"'"'
+check '! has "App Links" && ! logged "get-app-links"'
+FAKE_ADB_QUERY=two run "-r with two handlers" 0 T -r https://example.com/
+check 'has "  com.android.chrome/com.google.android.apps.chrome.IntentDispatcher" && has "Add -p <package>"'
+FAKE_ADB_QUERY=none run "-r with no handler" 1 T -r myapp://a
+check 'has "No app would open this link." && ! has "No activities found"'
+FAKE_ADB_QUERY=none run "-r with no handler in a package" 1 T -r -p com.example.app myapp://a
+check 'has "No app would open this link in com.example.app."'
+FAKE_ADB_APPLINKS=1 run "-r -p on https shows verification" 0 T -r -p com.example.app -b https://example.com/
+check 'logged "-c android.intent.category.BROWSABLE -d '"'"'https://example.com/'"'"' com.example.app"'
+check 'logged "shell pm get-app-links com.example.app" && has "App Links verification for com.example.app:" && has "example.com: verified"'
+run "-r -p on https, no App Links domains" 0 T -r -p com.example.app HTTPS://example.com/
+check 'has "com.example.app has no App Links domains"'
+run "-r ignores -c" 0 T -r -c myapp://a;                 check '! logged "force-stop"'
+
+# --- Several devices ------------------------------------------------------------------
+FAKE_ADB_DEVICES=$two run "two devices, input ends" 1 T myapp://a
+check 'has "Select a device:" && ! logged "am start"'
+INPUT='2\n' FAKE_ADB_DEVICES=$two run "two devices, 2 piped to the menu" 0 T myapp://a
+check 'logged "adb -s SERIALBBB shell am start"'
+
+if command -v expect >/dev/null; then
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=2 FAKE_ADB_DEVICES=$two trun "fzf picks device 2" 0 T myapp://a
+  check 'logged "adb -s SERIALBBB shell am start" && ! has "Select a device:"'
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=esc FAKE_ADB_DEVICES=$two trun "fzf: Esc exits" 1 T myapp://a
+  check 'has "No device selected." && ! logged "am start"'
+else
+  skip=$((skip+1)); echo "=== SKIP [fzf picker on a terminal] expect not found"
+fi
+
+# --- Config file ------------------------------------------------------------------------
+setconf() { mkdir -p "$(dirname "$conf")"; printf '%s\n' "$@" > "$conf"; }
+rm -f "$conf"
+run "no config file is fine" 0 T myapp://a;              check '! logged "com.example"'
+setconf '# my app' '' 'package = com.example.app' 'browsable="1"' "cold='1'"
+run "config overrides the defaults" 0 T myapp://a
+check 'logged "force-stop com.example.app" && logged "BROWSABLE -d '"'"'myapp://a'"'"' com.example.app"'
+run "-p beats the config" 0 T -p com.other.app myapp://a
+check 'logged "force-stop com.other.app" && logged "'"'"'myapp://a'"'"' com.other.app"'
+setconf 'package=com.example.app'
+run "-a ignores the package setting" 0 T -a myapp://a
+check '! logged "com.example.app" && logged "-d '"'"'myapp://a'"'"'"'
+run "-a with cold=1 in the config" 1 T -a -c myapp://a;  check 'has "-c needs a package: use -p, or set package= in $conf."'
+setconf 'package=com.example.app' 'speed=3'
+run "unknown setting" 1 T myapp://a
+check 'has "$conf, line 2: unknown setting \"speed\"." && [[ ! -s $FAKE_LOG ]]'
+setconf 'just some words'
+run "malformed line" 1 T myapp://a;                      check 'has "$conf, line 1: expected NAME=value"'
+setconf 'package="com.example.app'
+run "unclosed quote" 1 T myapp://a;                      check 'has "$conf, line 1: package has an opening quote"'
+setconf 'package=not a package'
+run "bad package" 1 T myapp://a;                         check 'has "$conf, line 1: package needs an app ID"'
+setconf 'cold=2'
+run "bad flag" 1 T myapp://a;                            check 'has "$conf, line 1: cold needs 0 or 1"'
+setconf 'package=com.example.app'
+run "-h shows the config path and package" 0 T -h
+check 'has "Config file: $conf" && has "(default: com.example.app)"'
+rm -f "$conf"
+XDG_CONFIG_HOME='' run "-h without XDG_CONFIG_HOME" 0 T -h
+check 'has "Config file: $HOME/.config/android-tools/adb-link.conf" && has "none, Android picks the app"'
+
+# --- Saved links: picking -----------------------------------------------------------------
+setconf 'package=com.example.app' 'link=Basket, 2 items | myapp://basket?items=2&x=1' \
+  'link = "Home | myapp://home"' 'link=myapp://no-desc'
+INPUT='1\n' run "no link: pick saved link 1" 0 T
+check 'has "Select a link:" && has "1) Basket, 2 items  myapp://basket?items=2&x=1"'
+# "Basket, 2 items" is 15 characters, so shorter descriptions pad to 15, then 2 spaces.
+check 'has "2) Home$(printf "%13s" "")myapp://home" && has "3) $(printf "%17s" "")myapp://no-desc"'
+check 'has "Link: myapp://basket?items=2&x=1" && logged "-d '"'"'myapp://basket?items=2&x=1'"'"' com.example.app"'
+INPUT='3\n' run "pick a link with no description" 0 T;   check 'logged "-d '"'"'myapp://no-desc'"'"'"'
+INPUT='9\nx\n2\n' run "bad answers, then 2" 0 T;        check 'logged "-d '"'"'myapp://home'"'"'"'
+run "no link, input ends" 1 T;                           check 'has "Select a link:" && ! logged "am start"'
+INPUT='1\n2\n' FAKE_ADB_DEVICES=$two run "picks a link, then a device" 0 T
+check 'logged "adb -s SERIALBBB shell am start" && logged "myapp://basket"'
+INPUT='2\n' run "-r works on a picked link" 0 T -r;      check 'logged "pm query-activities" && logged "myapp://home" && ! logged "am start"'
+run "a link argument skips the list" 0 T myapp://direct; check '! has "Select a link:" && logged "myapp://direct"'
+setconf 'link=myapp://a' 'link=myapp://b'
+INPUT='2\n' run "no descriptions: links only" 0 T
+check 'has "1) myapp://a" && has "2) myapp://b" && logged "-d '"'"'myapp://b'"'"'"'
+setconf 'link=Basket | basket-page'
+run "saved link without a scheme" 1 T myapp://a
+check 'has "$conf, line 1: link needs a link starting with a scheme" && [[ ! -s $FAKE_LOG ]]'
+setconf 'link='
+run "empty saved link" 1 T myapp://a;                    check 'has "$conf, line 1: link needs a link"'
+setconf 'link=myapp://a' 'link=myapp://b'
+run "-h counts the saved links" 0 T -h;                  check 'has "(2 set)"'
+if command -v expect >/dev/null; then
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=2 trun "fzf picks saved link 2" 0 T
+  check 'logged "-d '"'"'myapp://b'"'"'" && ! has "Select a link:"'
+  check 'grep -qF -- "--prompt=Link> " "$FAKE_FZF_LOG" && grep -qF "  in: 2${tab}myapp://b" "$FAKE_FZF_LOG"'
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=esc trun "fzf: Esc on the link picker" 1 T
+  check 'has "No link selected." && [[ ! -s $FAKE_LOG ]]'
+else
+  skip=$((skip+1)); echo "=== SKIP [fzf link picker] expect not found"
+fi
+
+# --- Saving links (-s) ----------------------------------------------------------------
+rm -f "$conf"
+run "-s with no link" 1 T -s Basket;                     check 'has "-s needs the link to save"'
+run "-s makes the file and fires" 0 T -s "  Basket, 2 items " 'myapp://basket?items=2&x=1'
+check 'has "Saved to $conf as \"Basket, 2 items\"." && logged "am start"'
+check '[[ $(cat "$conf") == "link=Basket, 2 items | myapp://basket?items=2&x=1" ]]'
+run "-s again: not added twice" 0 T -s Other 'myapp://basket?items=2&x=1'
+check 'has "Already saved in $conf as \"Basket, 2 items\"." && (( $(grep -c "^link=" "$conf") == 1 ))'
+run "-s -r saves without opening" 0 T -r -s '' myapp://plain
+check 'has "Saved to $conf." && ! logged "am start" && grep -qx "link=myapp://plain" "$conf"'
+INPUT='1\n' run "saved link reads back" 0 T;            check 'logged "-d '"'"'myapp://basket?items=2&x=1'"'"'"'
+FAKE_ADB_DEVICES='' run "-s saves even with no device" 1 T -s Offline myapp://offline
+check 'has "Saved to" && has "No devices connected" && grep -qx "link=Offline | myapp://offline" "$conf"'
+printf 'package=com.example.app' > "$conf"
+run "-s adds a newline to a file without one" 0 T -r -s Next myapp://next
+check '[[ $(sed -n 2p "$conf") == "link=Next | myapp://next" && $(sed -n 1p "$conf") == "package=com.example.app" ]]'
+run "-s: description with |" 1 T -s 'a | b' myapp://x;   check 'has "can'"'"'t contain \" | \""'
+run "-s: description starting with a quote" 1 T -s '"Basket' myapp://x
+check 'has "can'"'"'t start with"'
+run "-s: description starting with ~" 1 T -s '~home' myapp://x; check 'has "can'"'"'t start with"'
+run "-s: link with | needs a description" 1 T -s '' 'myapp://a | b'
+check 'has "needs a description"'
+run "-s: link without a scheme" 1 T -s Basket basket;    check 'has "doesn'"'"'t start with a scheme"'
+check '! grep -q "myapp://x\|basket$" "$conf"'
+rm -f "$conf"
+
+# --- Recording (-R) ----------------------------------------------------------------------
+# These run the real adb-record (through the wrapper above) against the fake
+# adb. Each waits for the fake recording to start, so each takes a few seconds.
+run "-R with -r" 1 T -R -r myapp://a;                    check 'has "-R records the link opening, and -r opens nothing." && [[ ! -s $FAKE_LOG ]]'
+run "-R without adb-record on PATH" 1 env PATH="$shared" /bin/bash "$tool" -R myapp://a
+check 'has "-R needs adb-record on PATH."'
+FAKE_ADB_DEVICES=$two run "-R with two devices" 1 T -R myapp://a
+check 'has "-R needs exactly one connected device for now, and 2 are connected." && ! logged "screenrecord" && ! logged "am start"'
+run "-h shows -R" 0 T -h;                                check 'has "-R          Record the screen"'
+
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R records, sends the link, Enter stops" 0 T -R 'myapp://product/1'
+check 'has "Recording Pixel 9 Pro" && has "Sending myapp://product/1" && has "Opened in com.example.app/.LinkActivity, warm start"'
+check '(( $(line "shell screenrecord") < $(line "am start") && $(line "am start") < $(line "pkill -INT screenrecord") ))'
+check 'has "Saved: " && ls "$desk" | grep -q "^screenrecord-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk"
+
+setconf 'link=Basket, 2 items | myapp://basket?items=2'
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R names the video after the saved description" 0 T -R 'myapp://basket?items=2'
+check 'ls "$desk" | grep -q "^basket-2-items-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk"
+INPUT='1\n' FAKE_ADB_REC_SECS=3 run "-R on a picked saved link" 0 T -R
+check 'has "Link: myapp://basket?items=2" && logged "am start" && ls "$desk" | grep -q "^basket-2-items-Pixel-9-Pro-"'
+rm -rf "$desk"
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R -s names the video after the new description" 0 T -R -s "  Home (logged out)!" myapp://home
+check 'has "Saved to" && ls "$desk" | grep -q "^home-logged-out-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk"
+setconf 'link=!!! | myapp://sym'
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: a description with no letters or digits keeps the usual name" 0 T -R myapp://sym
+check 'ls "$desk" | grep -q "^screenrecord-Pixel-9-Pro-[0-9]*-[0-9]*\.mp4$"'
+rm -rf "$desk" "$conf"
+
+DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R -c force-stops before recording" 0 T -R -c -p com.example.app myapp://a
+check '(( $(line "force-stop") < $(line "shell screenrecord") ))'
+# Enter comes once the recording has started, but inside the one second
+# adb-link waits before sending.
+DELAY=0.5 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: Enter before the link is sent" 1 T -R myapp://a
+check 'has "Recording stopped before the link was sent." && ! logged "am start" && has "Saved: "'
+check '(( $(grep -c "Recording stopped before" <<<"$out") == 1 ))'
+FAKE_ADB_NOPIDOF=1 DELAY=12 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: recording never seen on the device" 1 T -R myapp://a
+check 'has "Recording didn'"'"'t start within 10 seconds, so the link wasn'"'"'t sent." && ! logged "am start"'
+check '! has "Recording stopped before"'
+FAKE_ADB_AM=error DELAY=3 INPUT='\n' FAKE_ADB_REC_SECS=30 run "-R: nothing opens the link" 1 T -R myapp://a
+check 'has "Nothing opened it: no installed app handles this link." && has "Saved: "'
+mkdir -p "$XDG_CONFIG_HOME/android-tools"
+printf 'speed=3\n' > "$XDG_CONFIG_HOME/android-tools/adb-record.conf"
+run "-R: adb-record fails" 1 T -R myapp://a
+check 'has "unknown setting \"speed\"" && has "adb-record failed (exit 1)." && ! logged "am start" && ! has "Recording stopped"'
+rm -f "$XDG_CONFIG_HOME/android-tools/adb-record.conf"
+rm -rf "$desk"
+
+# --- Lint -------------------------------------------------------------------------------
+run "bash -n" 0 bash -n "$tool"
+run "bash -n (this script)" 0 bash -n "$here/run"
+
+echo
+echo "$pass passed, $fail failed, $skip skipped."
+if [[ -n ${CI:-} ]] && (( skip > 0 )); then exit 1; fi
+(( fail == 0 ))
