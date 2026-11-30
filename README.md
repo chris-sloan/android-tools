@@ -35,6 +35,7 @@ adb-link -c -p com.example.app "myapp://basket"  # only this app, from a cold st
 adb-link -b "https://example.com/offers"         # as if tapped on a web page
 adb-link -r -p com.example.app "https://example.com/"   # which apps would open it, plus App Links state
 adb-link -s "Basket, 2 items" "myapp://basket?items=2"   # save it to your list, then fire it
+adb-link -r -s "Basket, 2 items" "myapp://basket?items=2"   # save it without opening; just list the apps that would
 adb-link                                       # pick from your saved links
 adb-link -a -b -c -r -s "Offers" -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
 
