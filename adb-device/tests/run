@@ -20,8 +20,8 @@
 # expect they print a SKIP line.
 #
 # Some checks wait on the tool's own timeouts (5 seconds of am kill retries,
-# 10 seconds for an emulator that won't shut down), so a full run takes about
-# half a minute.
+# shutdown_timeout set to 2 for an emulator that won't shut down), so a full
+# run takes about 20 seconds.
 #
 # Floor points: 1 to 4 are met. Point 5 is met by the top-level tests/run,
 # which runs bash -n and shellcheck on this script.
@@ -188,8 +188,10 @@ check '(( $(line "emu avd name") < $(line "emu kill") && $(line "emu kill") < $(
 check '(( $(line "emulator -avd") < $(line "sys.boot_completed") ))'
 FAKE_ADB_NOAVD=1 run "-b: no AVD name" 1 T -b
 check 'has "Couldn'"'"'t get the AVD name from emulator-5554'"'"'s console." && ! logged "emu kill"'
+setconf 'shutdown_timeout=2'
 FAKE_ADB_EMU_STAYS=1 run "-b: emulator won't shut down" 1 T -b
-check 'has "emulator-5554 is still running 10 seconds after being told to shut down." && ! logged "emulator -avd"'
+check 'has "emulator-5554 is still running 2 seconds after being told to shut down." && ! logged "emulator -avd"'
+rm -f "$conf"
 FAKE_EMULATOR_FAIL=1 run "-b: emulator fails to start" 1 T -b
 check 'has "Unknown AVD name" && has "The emulator stopped while booting. The end of its log is above."'
 setconf 'boot_timeout=2'
@@ -228,6 +230,8 @@ setconf 'boot_timeout=0'
 run "boot_timeout of 0" 1 T -b;                          check 'has "$conf, line 1: boot_timeout needs a whole number of seconds above 0"'
 setconf 'boot_timeout=5m'
 run "boot_timeout not a number" 1 T -b;                  check 'has "boot_timeout needs a whole number"'
+setconf 'shutdown_timeout=0'
+run "shutdown_timeout of 0" 1 T -b;                      check 'has "$conf, line 1: shutdown_timeout needs a whole number of seconds above 0"'
 rm -f "$conf"
 XDG_CONFIG_HOME='' run "-h without XDG_CONFIG_HOME" 0 T -h
 check 'has "Config file: $HOME/.config/android-tools/adb-device.conf" && has "none, set package= in the config file" && has "(default: reopen it)" && has "(now 300)"'

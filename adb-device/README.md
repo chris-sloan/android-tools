@@ -82,7 +82,7 @@ Pixel_Tablet [emulator-5554] booted from scratch in 48 seconds.
 ```
 
 1. Asks the emulator's console for its AVD name.
-2. Shuts it down with the console's `kill` command and waits for it to leave `adb devices`.
+2. Shuts it down with the console's `kill` command and waits for it to leave `adb devices`, up to `shutdown_timeout` seconds (1 minute by default). An emulator with Quick Boot on saves a snapshot first, which took more than 10 seconds on a Pixel Tablet image.
 3. Starts the same AVD again with `emulator -avd <name> -port <port> -no-snapshot-load`. The port is the same as before, so the serial (`emulator-5554`) doesn't change. The emulator runs on its own, apart from adb-device, and its output goes to the log file named above.
 4. Waits for `sys.boot_completed` to be `1`, up to `boot_timeout` seconds (5 minutes by default).
 
@@ -101,6 +101,7 @@ The built-in defaults are the block at the top of the script:
 package=""        # app for process death, e.g. com.example.app
 reopen=1          # 1 = reopen the app after killing it, and report the screen
 boot_timeout=300  # seconds to wait for a cold-booted emulator to finish booting
+shutdown_timeout=60  # seconds to wait for an emulator to shut down before a cold boot
 ```
 
 To change them for good, use the config file below. Don't edit the script: your edits get in the way when you update. Command-line options override both for a single run.
@@ -139,4 +140,5 @@ boot_timeout=180
 | `Cold boot is for emulators` | You picked a real device. Pick the emulator instead. |
 | `emulator not found` | Add `$ANDROID_HOME/emulator` to PATH, or set `ANDROID_HOME`. |
 | `The emulator stopped while booting` | The end of the emulator's log is printed above the message. A common cause is another emulator already using the same AVD. |
+| `still running N seconds after being told to shut down` | The emulator is still saving its snapshot, or is stuck. Wait for it to close, or raise `shutdown_timeout` in the config file. If it never closes, quit it from its window. |
 | `hasn't finished booting after N seconds` | The emulator is still starting. Check its window, or raise `boot_timeout` in the config file. |

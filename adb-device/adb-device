@@ -7,6 +7,7 @@ set -eo pipefail
 package=""        # app for process death, e.g. com.example.app
 reopen=1          # 1 = reopen the app after killing it, and report the screen
 boot_timeout=300  # seconds to wait for a cold-booted emulator to finish booting
+shutdown_timeout=60  # seconds to wait for an emulator to shut down before a cold boot
 
 # --- Config file (overrides the defaults above; updates never touch it) -------
 # Lines of NAME=value. Blank lines and lines starting with # are skipped. A
@@ -15,7 +16,7 @@ boot_timeout=300  # seconds to wait for a cold-booted emulator to finish booting
 # The file is read as text, never run as a script.
 die() { echo "$*" >&2; exit 1; }
 conf_file="${XDG_CONFIG_HOME:-$HOME/.config}/android-tools/adb-device.conf"
-conf_names=" package reopen boot_timeout "
+conf_names=" package reopen boot_timeout shutdown_timeout "
 
 pkg_re='^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'
 
@@ -26,9 +27,9 @@ check_setting() {
       [[ -z $2 || $2 =~ $pkg_re ]] ||
         { echo "package needs an app ID like com.example.app (got \"$2\")."; return 1; } ;;
     reopen) [[ $2 == [01] ]] || { echo "$1 needs 0 or 1 (got \"$2\")."; return 1; } ;;
-    boot_timeout)
+    boot_timeout|shutdown_timeout)
       [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 > 0 )) ||
-        { echo "boot_timeout needs a whole number of seconds above 0 (got \"$2\")."; return 1; } ;;
+        { echo "$1 needs a whole number of seconds above 0 (got \"$2\")."; return 1; } ;;
   esac
 }
 
@@ -83,8 +84,10 @@ Options:
   -h          Show this help
 
 Config file: $conf_file
-Settings there (package, reopen, boot_timeout) replace the defaults; options win.
-Cold boot waits up to boot_timeout seconds (now $boot_timeout) for the boot to finish.
+Settings there (package, reopen, boot_timeout, shutdown_timeout) replace the
+defaults; options win. Cold boot waits up to shutdown_timeout seconds
+(now $shutdown_timeout) for the emulator to shut down, then up to boot_timeout
+seconds (now $boot_timeout) for it to finish booting.
 EOF
 }
 
@@ -296,7 +299,7 @@ listed() { adb devices < /dev/null | tail -n +2 | awk -v s="$1" '$1 == s { f = 1
 cold_boot() {
   is_emulator "$serial" ||
     die "Cold boot is for emulators, and $model [$serial] is a real device."
-  local emu avd port log epid waited start booted
+  local emu avd port log epid start booted
   emu=$(emulator_bin)
   [[ -n $emu ]] || die "emulator not found on PATH or in \$ANDROID_HOME/emulator. See the Toolbox README's setup."
 
@@ -306,12 +309,14 @@ cold_boot() {
   port=${serial#emulator-}
 
   echo "Shutting down $avd [$serial]."
+  # An emulator with Quick Boot on saves a snapshot before it exits, which
+  # takes more than 10 seconds on a tablet image.
   dev emu kill >/dev/null 2>&1 || true
-  waited=0
+  start=$(date +%s)
   while listed "$serial"; do
-    (( waited < 20 )) || die "$serial is still running 10 seconds after being told to shut down."
+    (( $(date +%s) - start < shutdown_timeout )) ||
+      die "$serial is still running $shutdown_timeout seconds after being told to shut down."
     sleep 0.5
-    waited=$((waited + 1))
   done
 
   log="${TMPDIR:-/tmp}"
