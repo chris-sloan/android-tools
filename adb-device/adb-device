@@ -1,0 +1,343 @@
+#!/usr/bin/env bash
+# adb-device: run a task on a connected Android device, such as simulating
+# process death for an app, or cold booting an emulator.
+set -eo pipefail
+
+# --- Defaults (edit these to taste) ------------------------------------------
+package=""        # app for process death, e.g. com.example.app
+reopen=1          # 1 = reopen the app after killing it, and report the screen
+boot_timeout=300  # seconds to wait for a cold-booted emulator to finish booting
+
+# --- Config file (overrides the defaults above; updates never touch it) -------
+# Lines of NAME=value. Blank lines and lines starting with # are skipped. A
+# value may be in "double" or 'single' quotes. A leading ~, $HOME or ${HOME}
+# becomes your home folder. Only the names in the defaults block are allowed.
+# The file is read as text, never run as a script.
+die() { echo "$*" >&2; exit 1; }
+conf_file="${XDG_CONFIG_HOME:-$HOME/.config}/android-tools/adb-device.conf"
+conf_names=" package reopen boot_timeout "
+
+pkg_re='^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$'
+
+# check_setting <name> <value>: if the value is no good, print why and return 1.
+check_setting() {
+  case $1 in
+    package)
+      [[ -z $2 || $2 =~ $pkg_re ]] ||
+        { echo "package needs an app ID like com.example.app (got \"$2\")."; return 1; } ;;
+    reopen) [[ $2 == [01] ]] || { echo "$1 needs 0 or 1 (got \"$2\")."; return 1; } ;;
+    boot_timeout)
+      [[ $2 =~ ^[0-9]+$ ]] && (( 10#$2 > 0 )) ||
+        { echo "boot_timeout needs a whole number of seconds above 0 (got \"$2\")."; return 1; } ;;
+  esac
+}
+
+load_config() {
+  [[ -f $conf_file ]] || return 0
+  local line n=0 name val err dq='^"(.*)"$' sq="^'(.*)'\$"
+  while IFS= read -r line || [[ -n $line ]]; do
+    n=$((n + 1))
+    line=${line#"${line%%[![:space:]]*}"}
+    line=${line%"${line##*[![:space:]]}"}
+    case $line in '' | '#'*) continue ;; esac
+    [[ $line =~ ^([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*=[[:space:]]*(.*)$ ]] ||
+      die "$conf_file, line $n: expected NAME=value (got \"$line\")."
+    name=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+    case $conf_names in *" $name "*) ;; *) die "$conf_file, line $n: unknown setting \"$name\"." ;; esac
+    if [[ $val =~ $dq || $val =~ $sq ]]; then
+      val=${BASH_REMATCH[1]}
+    elif [[ $val == [\"\']* ]]; then
+      die "$conf_file, line $n: $name has an opening quote with no closing one."
+    fi
+    case $val in
+      \~ | \~/*) val=$HOME${val:1} ;;
+      '$HOME' | '$HOME/'*) val=$HOME${val:5} ;;
+      '${HOME}' | '${HOME}/'*) val=$HOME${val:7} ;;
+    esac
+    err=$(check_setting "$name" "$val") || die "$conf_file, line $n: $err"
+    printf -v "$name" '%s' "$val"
+  done < "$conf_file"
+}
+load_config
+
+usage() {
+  local reopen_text="reopen it"
+  (( reopen )) || reopen_text="don't reopen it"
+  cat <<EOF
+Usage: adb-device [-k | -b] [-p package] [-n]
+
+Pick a device, then a task. Leave out -k and -b to pick the task from a menu.
+
+Tasks:
+  -k          Process death: send the app to the background, kill its process
+              the way Android does to free memory, then reopen it and report
+              the screen it comes back on. Any device. Needs a package
+  -b          Cold boot: shut the emulator down and start it again without
+              loading its snapshot. Emulators only
+
+Options:
+  -p package  App for process death, e.g. com.example.app
+              (default: ${package:-none, set package= in the config file})
+  -n          Process death: don't reopen the app; reopen it yourself from
+              Recents (default: $reopen_text)
+  -h          Show this help
+
+Config file: $conf_file
+Settings there (package, reopen, boot_timeout) replace the defaults; options win.
+Cold boot waits up to boot_timeout seconds (now $boot_timeout) for the boot to finish.
+EOF
+}
+
+task=""
+while getopts "kbp:nh" opt; do
+  case $opt in
+    k) [[ -z $task || $task == death ]] || die "Use -k or -b, not both."; task=death ;;
+    b) [[ -z $task || $task == boot ]] || die "Use -k or -b, not both."; task=boot ;;
+    p) package=$OPTARG ;;
+    n) reopen=0 ;;
+    h) usage; exit 0 ;;
+    *) usage; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+(( $# == 0 )) || die "adb-device takes no arguments (got \"$1\"). See adb-device -h."
+[[ -z $package || $package =~ $pkg_re ]] ||
+  die "-p needs an app ID like com.example.app (got \"$package\")."
+
+command -v adb >/dev/null || die "adb not found on PATH."
+
+# --- fzf pickers ---------------------------------------------------------------
+# With fzf installed and a terminal on standard input and standard error, a
+# picker uses fzf. Otherwise it is the numbered select menu. Setting
+# ANDROID_TOOLS_NO_FZF to anything non-empty turns fzf off.
+use_fzf() {
+  [[ -z ${ANDROID_TOOLS_NO_FZF:-} && -t 0 && -t 2 ]] && command -v fzf >/dev/null
+}
+
+# fzf_pick <prompt> <header>
+# Reads one label per line on standard input. Sets $picked to the chosen
+# line's position, counting from 1. Returns 1 if the user cancels.
+fzf_pick() {
+  local tab=$'\t' line
+  line=$(awk '{ print NR "\t" $0 }' |
+    fzf --height=40% --reverse --delimiter="$tab" --with-nth=2 --prompt="$1> " --header="$2") || return 1
+  picked=${line%%"$tab"*}
+}
+
+# pick <prompt> <header> <label>...: fzf or a numbered menu. Sets $picked to
+# the chosen label's position, counting from 1. Exits if nothing is chosen.
+pick() {
+  local prompt=$1 header=$2
+  shift 2
+  picked=""
+  if use_fzf; then
+    fzf_pick "$prompt" "$header" < <(printf '%s\n' "$@") || die "No $(tr '[:upper:]' '[:lower:]' <<<"$prompt") selected."
+  else
+    echo "$header:"
+    PS3="> "
+    select _ in "$@"; do
+      if [[ $REPLY =~ ^[0-9]+$ ]] && (( REPLY >= 1 && REPLY <= $# )); then
+        picked=$REPLY
+        break
+      fi
+    done
+    [[ -n $picked ]] || exit 1
+  fi
+}
+
+# --- Pick a device -----------------------------------------------------------
+# A local emulator's serial is emulator-<console port>. adb emu commands only
+# reach emulators with a serial like that, so it is also the test for "emulator".
+emu_re='^emulator-[0-9]+$'
+is_emulator() { [[ $1 =~ $emu_re ]]; }
+# adb shell reads standard input, so every adb call here gets /dev/null.
+# Otherwise it eats answers piped in for the menus.
+model_of() { adb -s "$1" shell getprop ro.product.model < /dev/null | tr -d '\r'; }
+kind_of() { if is_emulator "$1"; then echo emulator; else echo device; fi; }
+
+serials=()
+while read -r s state _; do
+  [[ $state == "device" ]] && serials+=("$s")
+done < <(adb devices < /dev/null | tail -n +2)
+
+if (( ${#serials[@]} == 0 )); then
+  die "No devices connected (check 'adb devices' for unauthorized ones)."
+elif (( ${#serials[@]} == 1 )); then
+  serial=${serials[0]}
+else
+  labels=()
+  for s in "${serials[@]}"; do labels+=("$(model_of "$s")  [$s]  $(kind_of "$s")"); done
+  pick "Device" "Select a device" "${labels[@]}"
+  serial=${serials[picked-1]}
+fi
+
+dev() { adb -s "$serial" "$@" < /dev/null; }
+model=$(model_of "$serial")
+
+# --- Pick a task ---------------------------------------------------------------
+if [[ -z $task ]]; then
+  tasks=(death)
+  labels=("Process death: background ${package:-the app} and kill it$( (( reopen == 0 )) || echo ", then reopen it")")
+  if is_emulator "$serial"; then
+    tasks+=(boot)
+    labels+=("Cold boot: restart this emulator without its snapshot")
+  fi
+  pick "Task" "What do you want to do on $model [$serial]" "${labels[@]}"
+  task=${tasks[picked-1]}
+fi
+
+# --- Process death (-k) --------------------------------------------------------
+# Android kills a backgrounded app's process when it needs memory, and keeps
+# the task, back stack and saved instance state, so the app can rebuild the
+# screen when the user comes back. 'am kill' does the same: it only kills
+# processes that are safe to kill, which is why the app goes to the background
+# first. 'am force-stop' is not the same: it also clears the task and saved
+# state, like swiping the app away.
+
+# top_activity: the resumed activity belonging to $package, if one is on
+# screen (Android 10 and later; a foldable or tablet can show more than one).
+top_activity() {
+  dev shell dumpsys activity activities 2>/dev/null | tr -d '\r' |
+    awk -v p="$package/" '!f && $1 ~ /^topResumedActivity=/ && index($3, p) == 1 { f = $3 } END { if (f) print f }'
+}
+
+app_pid() { dev shell pidof "$package" 2>/dev/null | tr -d '\r' || true; }
+
+process_death() {
+  [[ -n $package ]] || die "Process death needs a package: use -p, or set package= in $conf_file."
+  dev shell pm path "$package" >/dev/null 2>&1 ||
+    die "$package isn't installed on $model [$serial]."
+
+  local pid before tries out code=0 how
+  pid=$(app_pid)
+  [[ -n $pid ]] ||
+    die "$package isn't running on $model. Open it, go to the screen you want to test, then run this again."
+
+  before=$(top_activity)
+  echo "$package is running as process $pid on $model [$serial]."
+  if [[ -n $before ]]; then echo "On screen: $before"; fi
+
+  dev shell input keyevent KEYCODE_HOME
+  echo "Sent it to the background."
+
+  # Straight after Home the app is still stopping, and am kill leaves it
+  # alone. Try for up to 5 seconds.
+  how=""
+  tries=0
+  while (( tries < 10 )); do
+    sleep 0.5
+    dev shell am kill "$package"
+    if [[ -z $(app_pid) ]]; then how="am kill"; break; fi
+    tries=$((tries + 1))
+  done
+
+  if [[ -z $how ]]; then
+    # Something keeps the app alive, such as a foreground service. A debuggable
+    # build can kill its own process, which Android treats the same way.
+    pid=$(app_pid)
+    if [[ -n $pid ]]; then
+      out=$(dev shell run-as "$package" kill -9 "$pid" 2>&1 | tr -d '\r') || code=$?
+      if (( code == 0 )) && sleep 0.5 && [[ -z $(app_pid) ]]; then
+        how="run-as kill"
+      else
+        [[ -z $out ]] || echo "$out"
+        die "Android wouldn't kill $package (process ${pid}), and run-as couldn't either. Something keeps it alive, such as a foreground service, and run-as needs a debuggable build."
+      fi
+    else
+      how="am kill"
+    fi
+  fi
+  echo "Killed process $pid with $how. Android kept its task and saved state."
+
+  if (( reopen == 0 )); then
+    echo "Reopen $package from Recents to check it restores."
+    return 0
+  fi
+
+  # The launcher intent brings back the existing task, the same as tapping the
+  # app's icon or its card in Recents.
+  local activity state total newpid
+  out=$(dev shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$package" 2>&1 | tr -d '\r') || true
+  val() { awk -v k="$1:" '$1 == k { sub(/^[^:]*: */, ""); print; exit }' <<<"$out"; }
+  activity=$(val Activity)
+  state=$(val LaunchState)
+  total=$(val TotalTime)
+  if [[ -z $activity ]] || grep -q '^Error' <<<"$out"; then
+    printf '%s\n' "$out"
+    die "Couldn't reopen $package. Reopen it yourself from Recents to check it restores."
+  fi
+  newpid=$(app_pid)
+  echo
+  echo "Reopened in $activity${state:+, $(tr '[:upper:]' '[:lower:]' <<<"$state") start}${total:+, $total ms}${newpid:+, process $newpid}."
+  if [[ -z $before ]]; then
+    echo "Check the screen on the device: it should be the one you left."
+  elif [[ $activity == "$before" ]]; then
+    echo "Same activity as before. In a single-activity app, check the screen inside it is the one you left."
+  else
+    echo "It was on $before before. If it should come back there, the back stack or saved state wasn't restored."
+  fi
+}
+
+# --- Cold boot (-b) ------------------------------------------------------------
+# Shuts the emulator down with its console's kill command, then starts the same
+# AVD again on the same port (so the serial stays the same) with
+# -no-snapshot-load, which boots from scratch rather than from its Quick Boot
+# snapshot. The new emulator runs on its own, apart from this script.
+
+emulator_bin() {
+  if command -v emulator >/dev/null; then command -v emulator
+  elif [[ -x ${ANDROID_HOME:-$HOME/Library/Android/sdk}/emulator/emulator ]]; then
+    echo "${ANDROID_HOME:-$HOME/Library/Android/sdk}/emulator/emulator"
+  fi
+}
+
+listed() { adb devices < /dev/null | tail -n +2 | awk -v s="$1" '$1 == s { f = 1 } END { exit !f }'; }
+
+cold_boot() {
+  is_emulator "$serial" ||
+    die "Cold boot is for emulators, and $model [$serial] is a real device."
+  local emu avd port log epid waited start booted
+  emu=$(emulator_bin)
+  [[ -n $emu ]] || die "emulator not found on PATH or in \$ANDROID_HOME/emulator. See the Toolbox README's setup."
+
+  # Prints the AVD name, then a line saying OK.
+  avd=$(dev emu avd name 2>/dev/null | tr -d '\r' | head -n 1) || true
+  [[ -n $avd && $avd != OK ]] || die "Couldn't get the AVD name from $serial's console."
+  port=${serial#emulator-}
+
+  echo "Shutting down $avd [$serial]."
+  dev emu kill >/dev/null 2>&1 || true
+  waited=0
+  while listed "$serial"; do
+    (( waited < 20 )) || die "$serial is still running 10 seconds after being told to shut down."
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+
+  log="${TMPDIR:-/tmp}"
+  log="${log%/}/adb-device-$avd.log"
+  echo "Starting $avd without its snapshot. Emulator log: $log"
+  nohup "$emu" -avd "$avd" -port "$port" -no-snapshot-load > "$log" 2>&1 < /dev/null &
+  epid=$!
+  disown "$epid" 2>/dev/null || true
+
+  start=$(date +%s)
+  booted=""
+  while :; do
+    if ! kill -0 "$epid" 2>/dev/null; then
+      tail -n 20 "$log" >&2 || true
+      die "The emulator stopped while booting. The end of its log is above."
+    fi
+    booted=$(dev shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') || true
+    [[ $booted != 1 ]] || break
+    (( $(date +%s) - start < boot_timeout )) ||
+      die "$avd hasn't finished booting after $boot_timeout seconds. It is still starting; check its window, or the log at $log."
+    sleep 1
+  done
+  echo "$avd [$serial] booted from scratch in $(( $(date +%s) - start )) seconds."
+}
+
+case $task in
+  death) process_death ;;
+  boot) cold_boot ;;
+esac

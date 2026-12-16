@@ -1,0 +1,242 @@
+#!/bin/bash
+# Tests for adb-device. Needs nothing installed: adb is replaced with the shared
+# fake (tests/fakes/adb at the top of the repo) and the Android emulator with
+# the fake in this folder (fakes/emulator). Both log how they were called, so
+# nothing reaches a device. HOME points into a temp folder, which is removed on
+# exit. Runs adb-device under /bin/bash, which on macOS is bash 3.2.
+#
+#   adb-device/tests/run
+#
+# The fake adb's replies for process death follow output copied from a Pixel 9
+# Pro Fold (Android 17) and a Pixel Tablet emulator (Android 16) on 2026-12-16.
+# Process death was also run by hand on both, against Settings. The cold boot
+# replies (emu kill, sys.boot_completed) were written by hand, and cold boot
+# has not been run on a real emulator by these tests.
+#
+# Pickers use fzf when fzf is on PATH and standard input and error are
+# terminals. This script hides fzf from every other check by setting
+# ANDROID_TOOLS_NO_FZF=1, and the fzf checks turn it back on. Those checks run
+# the tool through tests/tty.exp with the fake fzf first on PATH. Without
+# expect they print a SKIP line.
+#
+# Some checks wait on the tool's own timeouts (5 seconds of am kill retries,
+# 10 seconds for an emulator that won't shut down), so a full run takes about
+# half a minute.
+#
+# Floor points: 1 to 4 are met. Point 5 is met by the top-level tests/run,
+# which runs bash -n and shellcheck on this script.
+
+here=$(cd "$(dirname "$0")" && pwd)
+tool="$here/../adb-device"
+shared="$here/../../tests/fakes"
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/empty" "$work/home" "$work/tmp"
+cd "$work" || exit 1
+export HOME="$work/home" TMPDIR="$work/tmp"
+export FAKE_LOG="$work/fake.log" FAKE_STATE="$work"
+export PATH="$here/fakes:$shared:$PATH"
+# Never fall back to a real SDK's emulator.
+export ANDROID_HOME="$work/empty"
+# The tool reads its config from here, never from the real ~/.config.
+export XDG_CONFIG_HOME="$work/config"
+conf="$XDG_CONFIG_HOME/android-tools/adb-device.conf"
+
+export ANDROID_TOOLS_NO_FZF=1 FAKE_FZF_LOG="$work/fzf.log"
+
+# --- Helpers ----------------------------------------------------------------------
+pass=0; fail=0; skip=0
+out=""
+reset_state() {
+  : > "$FAKE_LOG"; : > "$FAKE_FZF_LOG"
+  rm -f "$work"/fzf.count "$work"/app.* "$work"/emu.killed
+}
+# run <label> <expected exit code> <command...>. Standard input is INPUT (printf %b).
+run() {
+  local label=$1 want=$2 code r; shift 2
+  reset_state
+  out=$(printf '%b' "$INPUT" | "$@" 2>&1); code=$?
+  if [[ $code == "$want" ]]; then pass=$((pass+1)); r=PASS; else fail=$((fail+1)); r=FAIL; fi
+  echo "=== $r [$label] exit=$code (want $want)"
+  sed 's/^/    /' <<<"$out"
+}
+# trun: like run, but on a terminal (through expect). A command of T means the tool.
+trun() {
+  local label=$1 want=$2 code r; shift 2
+  if [[ $1 == T ]]; then shift; set -- /bin/bash "$tool" "$@"; fi
+  reset_state
+  out=$(/usr/bin/expect "$here/../../tests/tty.exp" "$@" 2>&1 </dev/null); code=$?
+  out=${out//$'\r'/}
+  if [[ $code == "$want" ]]; then pass=$((pass+1)); r=PASS; else fail=$((fail+1)); r=FAIL; fi
+  echo "=== $r [$label] exit=$code (want $want)"
+  sed 's/^/    /' <<<"$out"
+}
+check() {
+  if eval "$1"; then pass=$((pass+1)); echo "    PASS $1"; else fail=$((fail+1)); echo "    FAIL $1"; fi
+}
+has() { grep -qF -- "$1" <<<"$out"; }
+logged() { grep -qF -- "$1" "$FAKE_LOG"; }
+# line <text>: the number of the first fake call containing it (99999 if none).
+line() { local n; n=$(grep -nF -- "$1" "$FAKE_LOG" | head -n 1 | cut -d: -f1); echo "${n:-99999}"; }
+T() { /bin/bash "$tool" "$@"; }
+setconf() { mkdir -p "$(dirname "$conf")"; printf '%s\n' "$@" > "$conf"; }
+real=$'SERIALAAA\tdevice\n'
+# shellcheck disable=SC2034  # used inside the single-quoted strings that check evaluates
+reopen_cmd='am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p com.example.app'
+
+# --- Help and argument errors -------------------------------------------------------
+run "help" 0 T -h;                                       check 'has "Usage: adb-device" && has "-k          Process death"'
+run "unknown option" 1 T -z;                             check 'has "Usage: adb-device"'
+run "an argument" 1 T -k com.example.app;                check 'has "adb-device takes no arguments (got \"com.example.app\")." && [[ ! -s $FAKE_LOG ]]'
+run "-k and -b" 1 T -k -b;                               check 'has "Use -k or -b, not both."'
+run "-b and -k" 1 T -b -k;                               check 'has "Use -k or -b, not both."'
+run "bad -p" 1 T -k -p 'com.x; rm';                      check 'has "-p needs an app ID" && [[ ! -s $FAKE_LOG ]]'
+run "no adb on PATH" 1 env PATH="$work/empty" /bin/bash "$tool" -k -p com.example.app
+check 'has "adb not found on PATH."'
+FAKE_ADB_DEVICES='' run "no devices" 1 T -k -p com.example.app
+check 'has "No devices connected"'
+FAKE_ADB_DEVICES=$'SERIALAAA\tunauthorized\n' run "only an unauthorized device" 1 T -k
+check 'has "No devices connected"'
+
+# --- Process death (-k) ----------------------------------------------------------------
+run "-k needs a package" 1 T -k
+check 'has "Process death needs a package: use -p, or set package= in $conf." && ! logged "keyevent"'
+
+run "-k: background, kill, reopen" 0 T -k -p com.example.app
+check 'has "com.example.app is running as process 4321 on Pixel 9 Pro [emulator-5554]."'
+check 'has "On screen: com.example.app/.MainActivity" && has "Sent it to the background."'
+check 'has "Killed process 4321 with am kill. Android kept its task and saved state."'
+check 'has "Reopened in com.example.app/.MainActivity, cold start, 392 ms, process 5678."'
+check 'has "Same activity as before. In a single-activity app"'
+check 'logged "adb -s emulator-5554 shell pm path com.example.app" && logged "shell input keyevent KEYCODE_HOME"'
+check '(( $(grep -c "shell am kill com.example.app" "$FAKE_LOG") == 2 ))'
+check '(( $(line "keyevent") < $(line "am kill") && $(line "am kill") < $(line "$reopen_cmd") ))'
+check '! logged "force-stop" && ! logged "run-as"'
+
+FAKE_ADB_REOPEN=com.example.app/.HomeActivity run "-k: reopens on a different screen" 0 T -k -p com.example.app
+check 'has "Reopened in com.example.app/.HomeActivity" && has "It was on com.example.app/.MainActivity before. If it should come back there"'
+FAKE_ADB_TOP='' run "-k: nothing reported on screen" 0 T -k -p com.example.app
+check '! has "On screen:" && has "Check the screen on the device: it should be the one you left."'
+FAKE_ADB_TOP=com.other.app/.OtherActivity run "-k: another app on screen" 0 T -k -p com.example.app
+check '! has "On screen:" && has "Check the screen on the device"'
+run "-n: no reopen" 0 T -k -n -p com.example.app
+check 'has "Reopen com.example.app from Recents to check it restores." && ! logged "$reopen_cmd" && ! has "Reopened in"'
+FAKE_ADB_KILL=1 run "-k: am kill works first time" 0 T -k -p com.example.app
+check '(( $(grep -c "shell am kill" "$FAKE_LOG") == 1 ))'
+
+FAKE_ADB_APP=missing run "-k: not installed" 1 T -k -p com.example.app
+check 'has "com.example.app isn'"'"'t installed on Pixel 9 Pro [emulator-5554]." && ! logged "keyevent"'
+FAKE_ADB_APP=stopped run "-k: not running" 1 T -k -p com.example.app
+check 'has "com.example.app isn'"'"'t running on Pixel 9 Pro. Open it, go to the screen" && ! logged "keyevent"'
+FAKE_ADB_KILL=never FAKE_ADB_DEBUGGABLE=1 run "-k: am kill never works, run-as does" 0 T -k -p com.example.app
+check '(( $(grep -c "shell am kill" "$FAKE_LOG") == 10 )) && logged "shell run-as com.example.app kill -9 4321"'
+check 'has "Killed process 4321 with run-as kill." && has "Reopened in"'
+FAKE_ADB_KILL=never run "-k: nothing can kill it" 1 T -k -p com.example.app
+check 'has "run-as: package not debuggable: com.example.app"'
+check 'has "Android wouldn'"'"'t kill com.example.app (process 4321), and run-as couldn'"'"'t either." && ! logged "$reopen_cmd"'
+FAKE_ADB_REOPEN=error run "-k: reopening fails" 1 T -k -p com.example.app
+check 'has "Killed process 4321" && has "Error: Activity not started" && has "Couldn'"'"'t reopen com.example.app."'
+FAKE_ADB_DEVICES=$real run "-k on a real device" 0 T -k -p com.example.app
+check 'logged "adb -s SERIALAAA shell am kill com.example.app" && has "[SERIALAAA]" && has "Reopened in"'
+
+# --- Menus -------------------------------------------------------------------------------
+INPUT='1\n' run "emulator: menu offers both tasks, 1 is process death" 0 T -p com.example.app
+check 'has "What do you want to do on Pixel 9 Pro [emulator-5554]:"'
+check 'has "1) Process death: background com.example.app and kill it, then reopen it" && has "2) Cold boot: restart this emulator"'
+check 'logged "shell am kill" && ! logged "emu kill"'
+INPUT='1\n' FAKE_ADB_DEVICES=$real run "real device: menu offers process death only" 0 T -p com.example.app
+check 'has "1) Process death" && ! has "Cold boot" && logged "shell am kill"'
+run "task menu, input ends" 1 T -p com.example.app;      check 'has "What do you want to do" && ! logged "keyevent"'
+INPUT='1\n' run "menu label with -n" 0 T -n -p com.example.app
+check 'has "1) Process death: background com.example.app and kill it" && ! has "then reopen it"'
+INPUT='1\n' run "menu with no package, then process death" 1 T
+check 'has "1) Process death: background the app and kill it" && has "Process death needs a package"'
+INPUT='9\nx\n2\n' run "bad answers, then 2 (cold boot)" 0 T
+check 'logged "emu kill" && ! logged "am kill"'
+INPUT='2\n' FAKE_ADB_DEVICES=$'SERIALAAA\tdevice\nemulator-5556\tdevice\n' run "two devices: labels say which is which" 0 T -k -p com.example.app
+check 'has "1) Pixel 9 Pro  [SERIALAAA]  device" && has "2) Pixel 9 Pro  [emulator-5556]  emulator"'
+check 'logged "adb -s emulator-5556 shell am kill" && ! logged "adb -s SERIALAAA shell am kill"'
+FAKE_ADB_DEVICES=$'SERIALAAA\tdevice\nemulator-5556\tdevice\n' run "two devices, input ends" 1 T -k -p com.example.app
+check 'has "Select a device:" && ! logged "keyevent"'
+
+if command -v expect >/dev/null; then
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ='2 1' FAKE_ADB_DEVICES=$'SERIALAAA\tdevice\nemulator-5556\tdevice\n' \
+    trun "fzf picks device 2, then task 1" 0 T -p com.example.app
+  check 'logged "adb -s emulator-5556 shell am kill" && ! has "Select a device:"'
+  check 'grep -qF -- "--prompt=Device> " "$FAKE_FZF_LOG" && grep -qF -- "--prompt=Task> " "$FAKE_FZF_LOG"'
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=esc trun "fzf: Esc on the task picker" 1 T -p com.example.app
+  check 'has "No task selected." && ! logged "keyevent"'
+  ANDROID_TOOLS_NO_FZF='' FAKE_FZF_SEQ=esc FAKE_ADB_DEVICES=$'SERIALAAA\tdevice\nemulator-5556\tdevice\n' \
+    trun "fzf: Esc on the device picker" 1 T -k -p com.example.app
+  check 'has "No device selected." && ! logged "keyevent"'
+  INPUT='1\n' ANDROID_TOOLS_NO_FZF='' run "fzf not used with piped input" 0 T -p com.example.app
+  check 'has "What do you want to do" && [[ ! -s $FAKE_FZF_LOG ]]'
+else
+  skip=$((skip+1)); echo "=== SKIP [fzf pickers on a terminal] expect not found"
+fi
+
+# --- Cold boot (-b) ----------------------------------------------------------------------
+FAKE_ADB_DEVICES=$real run "-b on a real device" 1 T -b
+check 'has "Cold boot is for emulators, and Pixel 9 Pro [SERIALAAA] is a real device." && ! logged "emu"'
+run "-b: shut down, start without snapshot, wait for boot" 0 T -b
+check 'has "Shutting down Pixel_Tablet [emulator-5554]."'
+check 'has "Starting Pixel_Tablet without its snapshot. Emulator log: $TMPDIR/adb-device-Pixel_Tablet.log"'
+check 'has "Pixel_Tablet [emulator-5554] booted from scratch in "'
+check 'logged "emulator -avd Pixel_Tablet -port 5554 -no-snapshot-load" && [[ -f $TMPDIR/adb-device-Pixel_Tablet.log ]]'
+check '(( $(line "emu avd name") < $(line "emu kill") && $(line "emu kill") < $(line "emulator -avd") ))'
+check '(( $(line "emulator -avd") < $(line "sys.boot_completed") ))'
+FAKE_ADB_NOAVD=1 run "-b: no AVD name" 1 T -b
+check 'has "Couldn'"'"'t get the AVD name from emulator-5554'"'"'s console." && ! logged "emu kill"'
+FAKE_ADB_EMU_STAYS=1 run "-b: emulator won't shut down" 1 T -b
+check 'has "emulator-5554 is still running 10 seconds after being told to shut down." && ! logged "emulator -avd"'
+FAKE_EMULATOR_FAIL=1 run "-b: emulator fails to start" 1 T -b
+check 'has "Unknown AVD name" && has "The emulator stopped while booting. The end of its log is above."'
+setconf 'boot_timeout=2'
+FAKE_ADB_BOOTED='' run "-b: boot doesn't finish in time" 1 T -b
+check 'has "Pixel_Tablet hasn'"'"'t finished booting after 2 seconds."'
+rm -f "$conf"
+run "-b: no emulator anywhere" 1 env PATH="$shared:/usr/bin:/bin" /bin/bash "$tool" -b
+check 'has "emulator not found on PATH or in \$ANDROID_HOME/emulator." && ! logged "emu kill"'
+mkdir -p "$work/sdk/emulator"
+cp "$here/fakes/emulator" "$work/sdk/emulator/emulator"
+run "-b: emulator found in ANDROID_HOME" 0 env PATH="$shared:/usr/bin:/bin" ANDROID_HOME="$work/sdk" /bin/bash "$tool" -b
+check 'logged "emulator -avd Pixel_Tablet" && has "booted from scratch"'
+
+# --- Config file ------------------------------------------------------------------------
+rm -f "$conf"
+run "no config file is fine" 1 T -k;                     check 'has "Process death needs a package"'
+setconf '# my app' '' 'package = com.example.app' "reopen='0'" 'boot_timeout="60"'
+run "config sets the package and reopen" 0 T -k
+check 'logged "pm path com.example.app" && has "Reopen com.example.app from Recents"'
+run "-p beats the config" 0 T -k -p com.other.app
+check 'logged "pm path com.other.app" && ! logged "pm path com.example.app"'
+run "-h shows config values" 0 T -h
+check 'has "Config file: $conf" && has "(default: com.example.app)" && has "(default: don'"'"'t reopen it)" && has "(now 60)"'
+setconf 'package=com.example.app' 'speed=3'
+run "unknown setting" 1 T -k
+check 'has "$conf, line 2: unknown setting \"speed\"." && [[ ! -s $FAKE_LOG ]]'
+setconf 'just some words'
+run "malformed line" 1 T -k;                             check 'has "$conf, line 1: expected NAME=value"'
+setconf 'package="com.example.app'
+run "unclosed quote" 1 T -k;                             check 'has "$conf, line 1: package has an opening quote"'
+setconf 'package=not a package'
+run "bad package" 1 T -k;                                check 'has "$conf, line 1: package needs an app ID"'
+setconf 'reopen=yes'
+run "bad reopen" 1 T -k;                                 check 'has "$conf, line 1: reopen needs 0 or 1"'
+setconf 'boot_timeout=0'
+run "boot_timeout of 0" 1 T -b;                          check 'has "$conf, line 1: boot_timeout needs a whole number of seconds above 0"'
+setconf 'boot_timeout=5m'
+run "boot_timeout not a number" 1 T -b;                  check 'has "boot_timeout needs a whole number"'
+rm -f "$conf"
+XDG_CONFIG_HOME='' run "-h without XDG_CONFIG_HOME" 0 T -h
+check 'has "Config file: $HOME/.config/android-tools/adb-device.conf" && has "none, set package= in the config file" && has "(default: reopen it)" && has "(now 300)"'
+
+# --- Lint -------------------------------------------------------------------------------
+run "bash -n" 0 bash -n "$tool"
+run "bash -n (this script)" 0 bash -n "$here/run"
+
+echo
+echo "$pass passed, $fail failed, $skip skipped."
+if [[ -n ${CI:-} ]] && (( skip > 0 )); then exit 1; fi
+(( fail == 0 ))

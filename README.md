@@ -9,6 +9,7 @@ A set of simple quality of life Android helper tools.
 | [adb-record](adb-record/README.md) | Record an Android screen with taps shown, then pull the video to your Mac. | `adb-record checkout-crash`, then press Enter to stop |
 | [adb-shot](adb-shot/README.md) | Screenshot an Android screen to your Mac and the clipboard. | `adb-shot basket-overlap` |
 | [adb-link](adb-link/README.md) | Fire a deeplink at an Android device and see which app and screen opened it, or why nothing did. Save links you use often and pick from them. Record the screen while the link opens. | `adb-link "myapp://product/123"`, or `adb-link` to pick a saved one |
+| [adb-device](adb-device/README.md) | Run a task on a connected device: simulate process death for your app and report the screen it comes back on, or cold boot an emulator without its snapshot. | `adb-device -k -p com.example.app`, or `adb-device` to pick a task |
 | [vid-tool](vid-tool/README.md) | Fix, shrink, compress and trim a video, for example to get a screen recording under an upload limit. | `vid-tool`, then pick a video and what to do |
 | [doc-tool](doc-tool/README.md) | Find out-of-date Markdown pages in a git folder, such as a wiki, by when git says each was last edited, and open them in glow. | `doc-tool ~/wiki`, then pick what to see |
 
@@ -40,6 +41,11 @@ adb-link                                       # pick from your saved links
 adb-link -R -c -p com.example.app "myapp://basket"   # record the screen while it opens; Enter stops
 adb-link -a -b -c -r -s "Offers" -p com.example.app "https://example.com/?a=1&b=2"   # every option: options first, link last
 
+adb-device                        # pick a device, then a task from a menu
+adb-device -k -p com.example.app  # process death: background, kill, reopen, report the screen
+adb-device -b                     # cold boot an emulator without its snapshot
+adb-device -k -n -p com.example.app   # every process death option: -n leaves it closed for you to reopen
+
 vid-tool                       # pick a video from the Desktop, then pick from a menu
 vid-tool -f clip.mp4           # fix slow-motion playback; saved as clip-fixed.mp4
 vid-tool -w clip.mp4           # small WebM, no audio; saved as clip.webm
@@ -64,7 +70,7 @@ doc-tool -n -m 10 -l ~/wiki    # the 10 most recently edited pages (default 20; 
 
 ### 1. Android SDK tools on your PATH
 
-The `adb-` tools need `adb`. Add these lines to `~/.zshrc`:
+The `adb-` tools need `adb`. `adb-device -b` (cold boot) also needs `emulator`. Add these lines to `~/.zshrc`:
 
 ```bash
 export ANDROID_HOME="$HOME/Library/Android/sdk"
@@ -73,7 +79,7 @@ export PATH="$PATH:$ANDROID_HOME/platform-tools:$ANDROID_HOME/emulator:$ANDROID_
 
 Then open a new terminal tab, or run `source ~/.zshrc`.
 
-> **Maintain the build-tools version by hand.** `build-tools/36.0.0` is the version installed when this was written. Your SDK may not have it, or may have a newer one, and the path doesn't update itself. Check what you have with `ls "$ANDROID_HOME/build-tools"` and put that version in the line above. Only `aapt2`, `apksigner`, `zipalign` and `d8` come from build-tools; the tools in this folder only need `platform-tools` (for `adb`).
+> **Maintain the build-tools version by hand.** `build-tools/36.0.0` is the version installed when this was written. Your SDK may not have it, or may have a newer one, and the path doesn't update itself. Check what you have with `ls "$ANDROID_HOME/build-tools"` and put that version in the line above. Only `aapt2`, `apksigner`, `zipalign` and `d8` come from build-tools; the tools in this folder only need `platform-tools` (for `adb`) and, for `adb-device -b`, `emulator`.
 
 ### 2. ffmpeg (for vid-tool only)
 
