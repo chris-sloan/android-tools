@@ -1,0 +1,18 @@
+#!/bin/bash
+# Fake Android emulator for adb-device's cold boot tests. Written by hand.
+# Logs how it was called, then "comes back": removes $FAKE_STATE/emu.killed so
+# the fake adb lists the emulator again, and keeps running for a while like a
+# real emulator does.
+#   FAKE_LOG             file that gets one line per call
+#   FAKE_STATE           folder shared with the fake adb
+#   FAKE_EMULATOR_FAIL   set: print an error and exit 1 at once
+#   FAKE_EMULATOR_SECS   how long it keeps running (default 5)
+echo "emulator $*" >> "${FAKE_LOG:-/dev/null}"
+state=${FAKE_STATE:-/tmp}
+if [[ -n $FAKE_EMULATOR_FAIL ]]; then
+  echo "ERROR    | Unknown AVD name [Pixel_Tablet], use -list-avds to see valid list."
+  exit 1
+fi
+sleep 0.5
+rm -f "$state/emu.killed"
+sleep "${FAKE_EMULATOR_SECS:-5}"

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fake adb shared by the tests for adb-shot, adb-record and adb-link.
+# Fake adb shared by the tests for adb-shot, adb-record, adb-link and adb-device.
 # Put this folder first on PATH. It answers the adb commands those tools
 # use with canned output and logs every call. Nothing here talks to a device.
 #
@@ -27,6 +27,25 @@
 #   FAKE_ADB_AM_EXIT    exit code of 'am start' (default 0, or 1 for error)
 #   FAKE_ADB_QUERY      what 'pm query-activities' finds: one (default), two, none
 #   FAKE_ADB_APPLINKS   set: 'pm get-app-links' prints a verification block
+#
+# For adb-device (process death and cold boot). The app's process is a pid in
+# $FAKE_STATE/app.pid, made on the first 'pidof <package>' call.
+#   FAKE_ADB_APP        running (default), stopped (pidof never finds it),
+#                       missing ('pm path' finds no package)
+#   FAKE_ADB_KILL       calls to 'am kill' before it works (default 2, as seen on
+#                       a real device); never: it never works
+#   FAKE_ADB_DEBUGGABLE set: 'run-as <package> kill -9 <pid>' kills it
+#   FAKE_ADB_TOP        activity in 'dumpsys activity activities' (default
+#                       com.example.app/.MainActivity; set but empty: none)
+#   FAKE_ADB_REOPEN     Activity line when the app is reopened (default
+#                       com.example.app/.MainActivity); error: it fails
+#   FAKE_ADB_EMU_STAYS  set: 'emu kill' leaves the emulator in 'adb devices'
+#   FAKE_ADB_NOAVD      set: 'emu avd name' prints nothing
+#   FAKE_ADB_BOOTED     sys.boot_completed once the emulator is back (default 1;
+#                       set but empty: never)
+# While $FAKE_STATE/emu.killed exists (made by 'emu kill', removed by the fake
+# emulator), emulator-* serials are missing from 'adb devices' and any call to
+# one fails like real adb does.
 echo "adb $*" >> "${FAKE_LOG:-/dev/null}"
 state=${FAKE_STATE:-/tmp}
 
@@ -34,13 +53,87 @@ if [[ $1 == devices ]]; then
   # Written by hand: the header line and tab-separated "serial<TAB>state" rows
   # that the scripts read with 'read -r s state _'.
   echo "List of devices attached"
-  printf '%b' "${FAKE_ADB_DEVICES-emulator-5554\tdevice\n}"
+  if [[ -f $state/emu.killed ]]; then
+    printf '%b' "${FAKE_ADB_DEVICES-emulator-5554\tdevice\n}" | grep -v '^emulator-' || true
+  else
+    printf '%b' "${FAKE_ADB_DEVICES-emulator-5554\tdevice\n}"
+  fi
   echo
   exit 0
 fi
-if [[ $1 == -s ]]; then shift 2; fi
+serial=""
+if [[ $1 == -s ]]; then serial=$2; shift 2; fi
+if [[ $serial == emulator-* && -f $state/emu.killed ]]; then
+  # Real wording from adb when the serial has gone.
+  echo "adb: device '$serial' not found" >&2
+  exit 1
+fi
+
+pkg_case() {
+  # For adb-device. All written by hand, from the shapes copied from real
+  # devices (Pixel 9 Pro Fold, Android 17, and a Pixel Tablet emulator, Android
+  # 16, 2026-12-16): pm path prints "package:<apk path>" or nothing with exit 1;
+  # pidof prints a pid or nothing with exit 1; am kill and input print nothing.
+  local p=$2
+  case $1 in
+    path)
+      [[ ${FAKE_ADB_APP:-running} != missing ]] || exit 1
+      printf 'package:/data/app/~~abc==/%s-xyz==/base.apk\r\n' "$p" ;;
+    pidof)
+      if [[ ! -f $state/app.seen ]]; then
+        : > "$state/app.seen"
+        [[ ${FAKE_ADB_APP:-running} == stopped ]] || echo 4321 > "$state/app.pid"
+      fi
+      [[ -f $state/app.pid ]] || exit 1
+      printf '%s\r\n' "$(cat "$state/app.pid")" ;;
+    kill)
+      [[ ${FAKE_ADB_KILL:-2} != never ]] || exit 0
+      echo x >> "$state/app.kills"
+      if (( $(wc -l < "$state/app.kills") >= ${FAKE_ADB_KILL:-2} )); then rm -f "$state/app.pid"; fi ;;
+  esac
+}
 
 case "$*" in
+  "shell pm path "*) pkg_case path "$4" ;;
+  "shell am kill "*) pkg_case kill "$4" ;;
+  "shell input keyevent KEYCODE_HOME")
+    # Real: prints nothing.
+    ;;
+  "shell dumpsys activity activities")
+    # The topResumedActivity line is real (Pixel Tablet emulator, Android 16),
+    # with the activity swapped in. The rest of the real dump is left out.
+    printf 'ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\r\nDisplay #0 (activities from top to bottom):\r\n'
+    if [[ -n ${FAKE_ADB_TOP-com.example.app/.MainActivity} ]]; then
+      printf '    topResumedActivity=ActivityRecord{45900549 u0 %s t20}\r\n' "${FAKE_ADB_TOP-com.example.app/.MainActivity}"
+    fi
+    printf '    isSleeping=false\r\n' ;;
+  "shell run-as "*" kill -9 "*)
+    # The error is real for a system app; a non-debuggable app says
+    # "package not debuggable" instead. Success prints nothing.
+    if [[ -n $FAKE_ADB_DEBUGGABLE ]]; then rm -f "$state/app.pid"; exit 0; fi
+    echo "run-as: package not debuggable: $3" >&2
+    exit 1 ;;
+  "shell am start -W -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "*)
+    # Real (Pixel Tablet emulator, Android 16), with the activity swapped in.
+    if [[ $FAKE_ADB_REOPEN == error ]]; then
+      printf 'Error: Activity not started, unable to resolve Intent\r\n'
+      exit 1
+    fi
+    echo 5678 > "$state/app.pid"
+    printf 'Starting: Intent { act=android.intent.action.MAIN cat=[android.intent.category.LAUNCHER] pkg=%s }\r\n' "${10}"
+    printf 'Status: ok\r\nLaunchState: COLD\r\nActivity: %s\r\nTotalTime: 392\r\nWaitTime: 395\r\nComplete\r\n' \
+      "${FAKE_ADB_REOPEN:-com.example.app/.MainActivity}" ;;
+  "emu avd name")
+    # Real: the AVD name, then OK.
+    [[ -n $FAKE_ADB_NOAVD ]] || printf 'Pixel_Tablet\r\n'
+    printf 'OK\r\n' ;;
+  "emu kill")
+    # Written by hand. The emulator leaves 'adb devices' soon after.
+    echo "OK: killing emulator, bye bye"
+    [[ -n $FAKE_ADB_EMU_STAYS ]] || : > "$state/emu.killed" ;;
+  "shell getprop sys.boot_completed")
+    # Written by hand: 1 once booted, an empty line before that.
+    printf '%s\r\n' "${FAKE_ADB_BOOTED-1}" ;;
   "shell getprop ro.product.model")
     # Written by hand. Real adb shell output ends in \r\n, which the tools strip.
     printf 'Pixel 9 Pro\r\n' ;;
@@ -85,6 +178,9 @@ case "$*" in
     else
       exit 1
     fi ;;
+  "shell pidof "*)
+    # For adb-device: the app's process (see pkg_case).
+    pkg_case pidof "$3" ;;
   "shell pkill -INT screenrecord")
     # Written by hand. The real command sends SIGINT on the device. The fake
     # sends TERM to the fake screenrecord (see above).

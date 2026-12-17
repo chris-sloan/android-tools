@@ -90,7 +90,8 @@ Rules for canned fakes:
 - **Use real output when you have it.** If a reply was copied from a real device, say so in a comment: device, Android version, date. A reply written by hand should say that too. This shows which replies are known to match reality and which are a guess.
 - **A fake can't notice the real program changing.** If Android changes the format of a reply, the fake keeps passing. When a real device shows a bug the tests missed, add the real output as a test case first, then fix the tool.
 - **A fake that runs as a background job can't be stopped with Ctrl+C's signal.** bash starts background jobs with that signal ignored. Stop it with a different signal. This applies to the fake `screenrecord` behind `adb-record`.
-- The fake `adb` is shared by the `adb-` tools, so it lives in the top-level `tests/` folder. Its `am start`, `pm query-activities` and `pm get-app-links` replies (for `adb-link`) were copied from a real device; the rest were written by hand.
+- The fake `adb` is shared by the `adb-` tools, so it lives in the top-level `tests/` folder. Its `am start`, `pm query-activities` and `pm get-app-links` replies (for `adb-link`) were copied from a real device. Its process death replies (for `adb-device`) follow real output in shape, with the values written by hand. The rest were written by hand.
+- **`adb shell` reads standard input.** A tool that pipes answers into a menu loses them if an `adb shell` call runs first and reads them. The fake `adb` doesn't read standard input, so tests can't catch this. `adb-device` sends `/dev/null` to every `adb` call; check the same by hand on a real device in any new tool.
 
 ## Prompts
 
@@ -191,6 +192,7 @@ In place:
 - `vid-tool/tests/Brewfile`, the "provisional" header removed, and the one shellcheck warning (`ls | grep` in `vid-tool`) fixed ([issue #10](https://github.com/chris-sloan/android-tools/issues/10)).
 - `adb-record/tests/run` and `adb-shot/tests/run`, with the shared fake `adb` in `tests/fakes/adb` and the fake `osascript` and `open` in `adb-shot/tests/fakes` ([issue #8](https://github.com/chris-sloan/android-tools/issues/8)). They don't lint themselves: the top-level `tests/run` runs `bash -n` and `shellcheck` on them. Stopping `adb-record` with Ctrl+C is not tested.
 - `adb-link/tests/run`, using the shared fake `adb`. It checks the command line sent to the device, including how the link is quoted, but not how a real device shell splits it. Its `-R` checks run the real `adb-record` against the same fake.
+- `adb-device/tests/run`, using the shared fake `adb` and its own fake `emulator` in `adb-device/tests/fakes`. Process death was also run by hand on a real device and an emulator. Cold boot is covered by the fakes only.
 - `adb-shot -n` reads standard input, and its tests pipe in a full series and a cut-off one ([issue #6](https://github.com/chris-sloan/android-tools/issues/6)).
 - The CI workflow, including the pull request comment (`.github/workflows/tests.yml`, [issue #11](https://github.com/chris-sloan/android-tools/issues/11)).
 - The top-level `tests/run` and `tests/Brewfile` ([issue #9](https://github.com/chris-sloan/android-tools/issues/9)). It lints every tool script, every `tests/run` and `install.sh`, runs `install.sh` against a temp `HOME`, and checks each tool has a README, a `tests/run` and a row in the Tools table. The fakes under `tests/fakes` and `*/tests/fakes` are not linted. The tools use fzf when it is installed, and the tests hide it ([fzf pickers](#fzf-pickers)).
