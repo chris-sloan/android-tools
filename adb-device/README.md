@@ -1,6 +1,6 @@
 # adb-device
 
-Run a task on a connected Android device: simulate process death for your app on any device, or cold boot an emulator.
+Run a task on a connected Android device. Real devices and emulators each get the tasks that work on them.
 
 ```bash
 adb-device -k -p com.example.app
