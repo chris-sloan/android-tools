@@ -9,7 +9,7 @@ A set of simple quality of life Android helper tools.
 | [adb-record](adb-record/README.md) | Record an Android screen with taps shown, then pull the video to your Mac. | `adb-record checkout-crash`, then press Enter to stop |
 | [adb-shot](adb-shot/README.md) | Screenshot an Android screen to your Mac and the clipboard. | `adb-shot basket-overlap` |
 | [adb-link](adb-link/README.md) | Fire a deeplink at an Android device and see which app and screen opened it, or why nothing did. Save links you use often and pick from them. Record the screen while the link opens. | `adb-link "myapp://product/123"`, or `adb-link` to pick a saved one |
-| [adb-device](adb-device/README.md) | Run a task on a connected device: simulate process death for your app and report the screen it comes back on, or cold boot an emulator without its snapshot. | `adb-device -k -p com.example.app`, or `adb-device` to pick a task |
+| [adb-device](adb-device/README.md) | Run tasks on a connected device or emulator. See its [README](adb-device/README.md) for the tasks and which devices they work on. | `adb-device -k -p com.example.app`, or `adb-device` to pick a task |
 | [vid-tool](vid-tool/README.md) | Fix, shrink, compress and trim a video, for example to get a screen recording under an upload limit. | `vid-tool`, then pick a video and what to do |
 | [doc-tool](doc-tool/README.md) | Find out-of-date Markdown pages in a git folder, such as a wiki, by when git says each was last edited, and open them in glow. | `doc-tool ~/wiki`, then pick what to see |
 
