@@ -51,7 +51,7 @@ check_setting() {
       fi ;;
     ignore_re)
       # grep exits 2 on a bad pattern, 1 on no match.
-      echo | grep -qE "$2" 2>/dev/null || rc=$?
+      grep -qE "$2" <<< "" 2>/dev/null || rc=$?
       (( rc != 2 )) || { echo "ignore_re needs a valid extended regex (got \"$2\")."; return 1; } ;;
   esac
 }
@@ -188,7 +188,7 @@ ignore=""
 if (( ${#ignores[@]} > 0 )); then
   ignore=$(IFS='|'; echo "${ignores[*]}")
   # grep exits 2 on a bad pattern, 1 on no match.
-  rc=0; echo | grep -qE "$ignore" 2>/dev/null || rc=$?
+  rc=0; grep -qE "$ignore" <<< "" 2>/dev/null || rc=$?
   (( rc != 2 )) || die "-x needs a valid pattern (got \"$ignore\")."
 fi
 
